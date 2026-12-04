@@ -116,9 +116,9 @@ void test_efa_data_path_direct_qp_gen_initialization(void **state)
 
 	/* shifted_gen should be gen shifted into the upper bits */
 	assert_int_equal(sq_wq->shifted_gen,
-			 (uint16_t)(qp->data_path_direct_qp.gen << __bf_shf(sq_wq->desc_mask + 1)));
+			 (uint16_t)(qp->gen << __bf_shf(sq_wq->desc_mask + 1)));
 	assert_int_equal(rq_wq->shifted_gen,
-			 (uint16_t)(qp->data_path_direct_qp.gen << __bf_shf(rq_wq->desc_mask + 1)));
+			 (uint16_t)(qp->gen << __bf_shf(rq_wq->desc_mask + 1)));
 
 	/* gen_mask and desc_mask together should cover all 16 bits (no gap) */
 	assert_int_equal((uint16_t)(sq_wq->gen_mask | sq_wq->desc_mask), 0xFFFF);
@@ -247,7 +247,7 @@ void test_efa_data_path_direct_qp_gen_increments_across_qps(void **state)
 	uint8_t first_gen;
 
 	base_ep = efa_unit_test_construct_data_path_direct_ep(resource);
-	first_gen = base_ep->qp->data_path_direct_qp.gen;
+	first_gen = base_ep->qp->gen;
 
 	efa_unit_test_resource_destruct(resource);
 	memset(resource, 0, sizeof(*resource));
@@ -255,7 +255,7 @@ void test_efa_data_path_direct_qp_gen_increments_across_qps(void **state)
 	efa_unit_test_resource_construct(resource, FI_EP_RDM, EFA_DIRECT_FABRIC_NAME);
 	base_ep = container_of(resource->ep, struct efa_base_ep, util_ep.ep_fid);
 
-	assert_int_equal(base_ep->qp->data_path_direct_qp.gen, (uint8_t) (first_gen + 1));
+	assert_int_equal(base_ep->qp->gen, (uint8_t) (first_gen + 1));
 #else
 	skip();
 #endif

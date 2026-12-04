@@ -678,12 +678,12 @@ int efa_base_ep_enable_qp(struct efa_base_ep *base_ep, struct efa_qp *qp)
 		struct efa_data_path_direct_wq *rq_wq = &qp->data_path_direct_qp.rq.wq;
 
 		assert(ofi_genlock_held(&base_ep->domain->device->qp_table_lock));
-		qp->data_path_direct_qp.gen = ++base_ep->domain->device->qp_gen_table[qp->qp_num & base_ep->domain->device->qp_table_sz_m1];
+		qp->gen = ++base_ep->domain->device->qp_gen_table[qp->qp_num & base_ep->domain->device->qp_table_sz_m1];
 
 		sq_wq->gen_mask = ~sq_wq->desc_mask;
-		sq_wq->shifted_gen = qp->data_path_direct_qp.gen << __builtin_ctz(sq_wq->desc_mask + 1);
+		sq_wq->shifted_gen = qp->gen << __builtin_ctz(sq_wq->desc_mask + 1);
 		rq_wq->gen_mask = ~rq_wq->desc_mask;
-		rq_wq->shifted_gen = qp->data_path_direct_qp.gen << __builtin_ctz(rq_wq->desc_mask + 1);
+		rq_wq->shifted_gen = qp->gen << __builtin_ctz(rq_wq->desc_mask + 1);
 	}
 #endif
 

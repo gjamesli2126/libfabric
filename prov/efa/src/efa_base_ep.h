@@ -11,6 +11,7 @@
 #include "ofi.h"
 #include "ofi_util.h"
 #include "efa_av.h"
+#include "efa_cacheline.h"
 #include "efa_thread_annotations.h"
 #include "proto/efa_proto_protocol.h"
 #include "efa_data_path_direct_structs.h"
@@ -47,20 +48,74 @@
 #define efa_rx_flags(efa_base_ep) ((efa_base_ep)->util_ep.rx_op_flags)
 #define efa_tx_flags(efa_base_ep) ((efa_base_ep)->util_ep.tx_op_flags)
 
+/*
+ * Members are ordered by use, so the ones every post reads share the first
+ * cache lines, and by size, so there are no holes. ibv_qp is only used to
+ * create and destroy the QP, so it goes last.
+ */
 struct efa_qp {
-	struct ibv_qp *ibv_qp;
 	struct ibv_qp_ex *ibv_qp_ex;
 	struct efa_base_ep *base_ep;
 	uint32_t qp_num;
 	uint32_t qkey;
-	bool data_path_direct_enabled;
 	uint16_t max_inline_send;
 	uint16_t max_inline_write;
+	bool data_path_direct_enabled;
+	bool unsolicited_write_recv_enabled;
 #if HAVE_EFA_DATA_PATH_DIRECT
+	/* QP generation counter, kept here and not in data_path_direct_qp so
+	 * it fills the space after the members above instead of adding padding
+	 * at the end of data_path_direct_qp. */
+	uint16_t gen;
 	struct efa_data_path_direct_qp data_path_direct_qp;
 #endif
-	bool unsolicited_write_recv_enabled;
+	struct ibv_qp *ibv_qp;
 };
+
+/* Cache line 0 holds what every post reads; the send queue state that follows
+ * it is split so the lock and doorbell pointers share line 0 with it. */
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, ibv_qp_ex, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, base_ep, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, qp_num, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, qkey, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, max_inline_send, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, max_inline_write, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_enabled, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, unsolicited_write_recv_enabled, 0);
+#if HAVE_EFA_DATA_PATH_DIRECT
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, gen, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.wq.wrid, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.wq.wrid_idx_pool, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.wq.wqlock, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.wq.db, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.wq.wqe_size, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.wq.max_batch, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.wq.phase, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.wq.pc, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.wq.desc_mask, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.wq.wrid_idx_pool_next, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.wq.gen_mask, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.wq.shifted_gen, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.wq.req_id_64_bit, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.desc, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.num_wqe_pending, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.num_uncommitted_wqes, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.sq.action_block_offset, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.rq.wq.wrid, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.rq.wq.wrid_idx_pool, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.rq.wq.wqlock, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.rq.wq.db, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.rq.wq.wqe_size, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.rq.wq.max_batch, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.rq.wq.phase, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.rq.wq.pc, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.rq.wq.desc_mask, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.rq.wq.wrid_idx_pool_next, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.rq.wq.gen_mask, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.rq.wq.shifted_gen, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.rq.wq.req_id_64_bit, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_qp, data_path_direct_qp.rq.buf, 2);
+#endif
 
 /*
  * Query the device's maximum inline data for a QP configuration. qp_flags and
@@ -135,28 +190,27 @@ enum context_mode {
 	USE_CONTEXT2,
 };
 
+/*
+ * Members after util_ep are ordered by use and by size, so there are no
+ * holes: cache line 6 holds what every post reads, line 7 what operation
+ * tracking and the RMA limits need, and line 8 what only setup and teardown
+ * use. util_ep has to stay first because libfabric casts a fid to the ep, and
+ * it is 384 bytes, so line 6 starts right after it.
+ */
 struct efa_base_ep {
 	struct util_ep util_ep;
-	struct efa_domain *domain;
+
+	/* cache line 6: read by every post */
 	struct efa_qp *qp;
 	struct efa_av *av;
-	struct fi_info *info;
-	enum context_mode context_mode;
-	size_t rnr_retry;
-	struct efa_ep_addr src_addr;
-
-	bool util_ep_initialized;
-	bool efa_qp_enabled;
-	bool is_wr_started;
-
+	struct efa_domain *domain;
 	struct efa_recv_wr *efa_recv_wr_vec;
 	size_t recv_wr_index;
-
 	size_t max_msg_size;		/**< #FI_OPT_MAX_MSG_SIZE */
-	size_t max_rma_size;		/**< #FI_OPT_MAX_RMA_SIZE */
 	size_t inject_msg_size;		/**< #FI_OPT_INJECT_MSG_SIZE */
-	size_t inject_rma_size;		/**< #FI_OPT_INJECT_RMA_SIZE */
-
+	enum context_mode context_mode;
+	bool efa_qp_enabled;
+	bool is_wr_started;
 	bool use_unsolicited_write_recv;
 
 	/* Whether completion-action support is enabled on this endpoint
@@ -164,7 +218,9 @@ struct efa_base_ep {
 	 * enabled because it governs QP send-queue allocation (wide WQEs). */
 	bool comp_action_enabled;
 
-	/* Pools and list for outstanding operation entries, one pool per
+	/* cache line 7: operation tracking and RMA limits.
+	 *
+	 * Pools and list for outstanding operation entries, one pool per
 	 * direction. Each endpoint type fills them with its own entry
 	 * type, efa_direct_ope for efa-direct and efa_proto_ope for efa-proto.
 	 * Entries from both are linked via ope_list and used to warn on MR
@@ -172,13 +228,52 @@ struct efa_base_ep {
 	struct ofi_bufpool *txe_pool;
 	struct ofi_bufpool *rxe_pool;
 	struct dlist_entry ope_list;
+	size_t max_rma_size;		/**< #FI_OPT_MAX_RMA_SIZE */
+	size_t inject_rma_size;		/**< #FI_OPT_INJECT_RMA_SIZE */
+	struct fi_info *info;
+	size_t rnr_retry;
+
+	/* cache line 8: setup and teardown only */
+	struct efa_ep_addr src_addr;
 
 	/* XPU resources handed out by fi_ep_export_xpu(), released on close */
 	struct efa_xpu_ep_state *xpu_state;
 
 	/* entry for efa_domain->base_ep_list */
 	struct dlist_entry base_ep_entry;
+
+	bool util_ep_initialized;
+	/* 7 bytes of trailing padding: sizeof is a multiple of 8 */
 };
+
+/*
+ * util_ep is 384 bytes, so the members after it start cache line 6. It is 8
+ * bytes larger with --enable-debug, which moves everything after it, so the
+ * placement is only checked in release builds.
+ */
+#if !ENABLE_DEBUG
+EFA_ASSERT_FIELD_STARTS_CACHELINE(struct efa_base_ep, qp);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, qp, 6);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, av, 6);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, domain, 6);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, efa_recv_wr_vec, 6);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, recv_wr_index, 6);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, max_msg_size, 6);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, inject_msg_size, 6);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, context_mode, 6);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, efa_qp_enabled, 6);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, is_wr_started, 6);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, use_unsolicited_write_recv, 6);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, comp_action_enabled, 6);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, txe_pool, 7);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, rxe_pool, 7);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, ope_list, 7);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, max_rma_size, 7);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, inject_rma_size, 7);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, info, 7);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_base_ep, rnr_retry, 7);
+EFA_ASSERT_MAX_CACHELINES(struct efa_base_ep, 9);
+#endif
 
 int efa_base_ep_bind_av(struct efa_base_ep *base_ep, struct efa_av *av);
 

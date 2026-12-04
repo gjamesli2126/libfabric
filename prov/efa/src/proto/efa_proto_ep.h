@@ -68,36 +68,93 @@ struct efa_proto_ep_queued_copy {
 struct efa_proto_ep {
 	struct efa_base_ep base_ep;
 
-	struct ofi_genlock srx_lock;
-
-	/* self_ah necessary for local reads when application does not insert
-	 * its own address into the AV */
-	struct efa_ah *self_ah;
-
-	/**
-	 * Default to 0
+	/*
+	 * Members are ordered by use and by size, so the ones the post and
+	 * progress paths read share the first cache lines and there are no
+	 * holes. base_ep has to stay first. The cache line numbers below count
+	 * from the start of the struct, and base_ep takes lines 0 to 8.
 	 */
-	uint64_t host_id;
 
-	/* per-version extra feature/request flag */
-	uint64_t extra_info[EFA_PROTO_MAX_NUM_EXINFO];
+	/* cache line 9: tx post path */
+	/* number of outstanding tx ops on efa device */
+	size_t efa_outstanding_tx_ops;
+	size_t efa_max_outstanding_tx_ops;
+	size_t efa_rnr_queued_pkt_cnt;
+	/* Resource management flag */
+	uint64_t rm_full;
+	size_t mtu_size;
+	/* Applicaiton's message prefix size. */
+	size_t msg_prefix_size;
+	/* buffer pool for send & recv */
+	struct ofi_bufpool *efa_tx_pkt_pool;
+	struct ofi_bufpool *efa_rx_pkt_pool;
 
+	/* cache line 10: send/recv post path and rx packet accounting */
+	/* fi_addr-indexed maps from this endpoint to its peers,
+	 * one for the explicit AV and one for the implicit AV. Peers are
+	 * allocated from efa_proto_peer_pool and the maps hold pointers to them. */
+	struct efa_av_array *fi_addr_to_peer_map;
+	/* Work arrays for posting send packets, to avoid stack allocation */
+	struct efa_proto_pke **send_pkt_entry_vec;
+	size_t send_pkt_entry_vec_size;
+	struct efa_proto_pke **pke_vec;
+	/* outstanding ops are tracked in base_ep.ope_list */
+
+	/*
+	 * number of posted RX packets for EFA device
+	 */
+	size_t efa_rx_pkts_posted;
+	/*
+	 * Number of RX packets to be posted by progress engine for EFA device.
+	 * It exists because posting RX packets by bulk is more efficient.
+	 */
+	size_t efa_rx_pkts_to_post;
+	/*
+	 * Number of RX packets that are held (not released) by progress engine
+	 * due to queued hmem copy or local read.
+	 */
+	size_t efa_rx_pkts_held;
+	size_t max_data_payload_size;
+
+	/* cache line 11: progress engine queues */
+	/* queued op entries */
+	struct dlist_entry ope_queued_list;
+	/* tx/rx_entries used by long CTS msg/write/read protocol which have data to be sent */
+	struct dlist_entry ope_longcts_send_list;
+	/* list of #efa_proto_peer that are in backoff due to RNR */
+	struct dlist_entry peer_backoff_list;
+	/* list of #efa_proto_peer that will retry posting handshake pkt */
+	struct dlist_entry handshake_queued_peer_list;
+	/* linked into efa_proto_cq->progress_ep_list when this EP has queued work */
+
+	/* cache line 12: progress engine state and flags */
+	struct dlist_entry progress_ep_entry
+		OFI_TSA_GUARDED_BY(efa_progress_ep_list_lock_sym);
 	/* shm provider fid */
 	struct fid_ep *shm_ep;
-	/* shm srx fid (shm-owned) */
-	struct fid_ep *shm_srx;
-	/* shm peer_srx (efa-owned) */
-	struct fid_peer_srx *shm_peer_srx;
-
-	size_t mtu_size;
-	size_t max_tagged_size;		/**< #FI_OPT_MAX_TAGGED_SIZE */
-	size_t max_atomic_size;		/**< #FI_OPT_MAX_ATOMIC_SIZE */
-	size_t inject_tagged_size;	/**< #FI_OPT_INJECT_TAGGED_SIZE */
-	size_t inject_atomic_size;	/**< #FI_OPT_INJECT_ATOMIC_SIZE */
-
+	struct fid_ep *peer_srx_ep; /* support sharing receive context with peer providers */
+	struct efa_av_array *fi_addr_to_peer_map_implicit;
+	int	hmem_p2p_opt; /* what to do for hmem transfers */
+	int queued_copy_num;
+	int blocking_copy_rxe_num; /* number of RX entries that are using gdrcopy/cudaMemcpy */
 	/* Application requested resource management support */
 	int handle_resource_management;
-
+	/* whether this EP is on the CQ's progress_ep_list */
+	bool needs_progress;
+	bool shm_permitted; /* Whether the endpoint is allowed to use shared memory for intra-node communication */
+	/* use_device_rdma:
+	   Can be set via fi_setopt in API >= 1.18.
+	   User can override default and setopt using environment variable FI_EFA_USE_DEVICE_RDMA (any API version)
+	   When environment sets to true abort() if no hardware support.
+	   When setopt sets to true, return error if no hardware support.
+	   When setopt attempts to conflict with environment variable, return error.
+	   Defaults to true when hardware allows.
+	*/
+	bool use_device_rdma;
+	bool cuda_api_permitted; /**< whether end point is permitted to call CUDA API */
+	bool sendrecv_in_order_aligned_128_bytes; /**< whether to support in order send/recv of each aligned 128 bytes memory region */
+	bool write_in_order_aligned_128_bytes; /**< whether to support in order write of each aligned 128 bytes memory region */
+	bool homogeneous_peers; /* peers always support the same capabilities in extra_info as this ep */
 	/**
 	 * Whether an old peer with the same EP configuration could have
 	 * use_zcpy_rx=1. Used to enforce handshake before sending, so we
@@ -105,35 +162,20 @@ struct efa_proto_ep {
 	 */
 	bool peer_may_have_zcpy_rx;
 
-	/* rx/tx queue size of core provider */
-	size_t efa_max_outstanding_rx_ops;
-	size_t efa_max_outstanding_tx_ops;
-	size_t efa_rnr_queued_pkt_cnt;
-	size_t max_data_payload_size;
-
-	/* Resource management flag */
-	uint64_t rm_full;
-
-
-	/* Applicaiton's message prefix size. */
-	size_t msg_prefix_size;
-
-	/* threshold to release multi_recv buffer */
-	size_t min_multi_recv_size;
-
-	/* buffer pool for send & recv */
-	struct ofi_bufpool *efa_tx_pkt_pool;
-	struct ofi_bufpool *efa_rx_pkt_pool;
-
+	/* cache lines 13 to 14: locks, peer pools, and rx pools */
+	struct ofi_genlock srx_lock;
+	struct ofi_bufpool *efa_proto_peer_pool;
+	/* buffer pool for peer reorder circular buffer */
+	struct ofi_bufpool *peer_robuf_pool;
+	/* Serializes configuration-path ep-level operations. */
+	struct ofi_genlock ctrl_lock;
 	/* staging area for unexpected and out-of-order packets */
 	struct ofi_bufpool *rx_unexp_pkt_pool;
 	struct ofi_bufpool *rx_ooo_pkt_pool;
-
 	/* staging area for read copy */
-	struct ofi_bufpool *rx_readcopy_pkt_pool;
-	int rx_readcopy_pkt_pool_used;
-	int rx_readcopy_pkt_pool_max_used;
 
+	/* cold: setup, teardown, and rarely taken paths */
+	struct ofi_bufpool *rx_readcopy_pkt_pool;
 	/* data structure to maintain overflow pke linked list entry */
 	struct ofi_bufpool *overflow_pke_pool;
 	/* data structure to maintain pkt rx map */
@@ -145,32 +187,37 @@ struct efa_proto_ep {
 	struct ofi_bufpool *rx_atomrsp_pool;
 	/* list of pre-posted recv buffers */
 	struct dlist_entry rx_posted_buf_list;
-	/* queued op entries */
-	struct dlist_entry ope_queued_list;
-	/* tx/rx_entries used by long CTS msg/write/read protocol which have data to be sent */
-	struct dlist_entry ope_longcts_send_list;
-	/* list of #efa_proto_peer that are in backoff due to RNR */
-	struct dlist_entry peer_backoff_list;
-	/* list of #efa_proto_peer that will retry posting handshake pkt */
-	struct dlist_entry handshake_queued_peer_list;
-	/* linked into efa_proto_cq->progress_ep_list when this EP has queued work */
-	struct dlist_entry progress_ep_entry
-		OFI_TSA_GUARDED_BY(efa_progress_ep_list_lock_sym);
-	/* whether this EP is on the CQ's progress_ep_list */
-	bool needs_progress;
-
-	/* fi_addr-indexed maps from this endpoint to its peers,
-	 * one for the explicit AV and one for the implicit AV. Peers are
-	 * allocated from efa_proto_peer_pool and the maps hold pointers to them. */
-	struct efa_av_array *fi_addr_to_peer_map;
-	struct efa_av_array *fi_addr_to_peer_map_implicit;
-	struct ofi_bufpool *efa_proto_peer_pool;
-	/* Serializes configuration-path ep-level operations. */
-	struct ofi_genlock ctrl_lock;
-
-	/* buffer pool for peer reorder circular buffer */
-	struct ofi_bufpool *peer_robuf_pool;
-
+	/* track operations with posted packets to ack a remote */
+	struct dlist_entry ope_posted_ack_list;
+	struct dlist_entry entry;
+	size_t *send_pkt_entry_vec_data_sizes;
+	/* the count of opes queued before handshake is made with their peers */
+	size_t ope_queued_before_handshake_cnt;
+	int rx_readcopy_pkt_pool_used;
+	int rx_readcopy_pkt_pool_max_used;
+	/* self_ah necessary for local reads when application does not insert
+	 * its own address into the AV */
+	struct efa_ah *self_ah;
+	/**
+	 * Default to 0
+	 */
+	uint64_t host_id;
+	/* per-version extra feature/request flag */
+	uint64_t extra_info[EFA_PROTO_MAX_NUM_EXINFO];
+	/* shm srx fid (shm-owned) */
+	struct fid_ep *shm_srx;
+	/* shm peer_srx (efa-owned) */
+	struct fid_peer_srx *shm_peer_srx;
+	struct fi_info *shm_info;	/* fi_info used to create shm_ep */
+	size_t max_tagged_size;		/**< #FI_OPT_MAX_TAGGED_SIZE */
+	size_t max_atomic_size;		/**< #FI_OPT_MAX_ATOMIC_SIZE */
+	size_t inject_tagged_size;	/**< #FI_OPT_INJECT_TAGGED_SIZE */
+	size_t inject_atomic_size;	/**< #FI_OPT_INJECT_ATOMIC_SIZE */
+	/* threshold to release multi_recv buffer */
+	size_t min_multi_recv_size;
+	/* rx/tx queue size of core provider */
+	size_t efa_max_outstanding_rx_ops;
+	struct efa_proto_ep_queued_copy queued_copy_vec[EFA_PROTO_MAX_QUEUED_COPY];
 #if ENABLE_DEBUG
 	/* buffer pool for packet debug info */
 	struct ofi_bufpool *pke_debug_info_pool;
@@ -190,62 +237,49 @@ struct efa_proto_ep {
 	size_t send_comps;
 	size_t recv_comps;
 #endif
-	/* outstanding ops are tracked in base_ep.ope_list */
-
-	/*
-	 * number of posted RX packets for EFA device
-	 */
-	size_t efa_rx_pkts_posted;
-	/*
-	 * Number of RX packets to be posted by progress engine for EFA device.
-	 * It exists because posting RX packets by bulk is more efficient.
-	 */
-	size_t efa_rx_pkts_to_post;
-
-	/*
-	 * Number of RX packets that are held (not released) by progress engine
-	 * due to queued hmem copy or local read.
-	 */
-	size_t efa_rx_pkts_held;
-
-	/* number of outstanding tx ops on efa device */
-	size_t efa_outstanding_tx_ops;
-
-	struct efa_proto_ep_queued_copy queued_copy_vec[EFA_PROTO_MAX_QUEUED_COPY];
-	int queued_copy_num;
-	int blocking_copy_rxe_num; /* number of RX entries that are using gdrcopy/cudaMemcpy */
-
-	int	hmem_p2p_opt; /* what to do for hmem transfers */
-	struct fid_ep *peer_srx_ep; /* support sharing receive context with peer providers */
-	bool cuda_api_permitted; /**< whether end point is permitted to call CUDA API */
-	bool shm_permitted; /* Whether the endpoint is allowed to use shared memory for intra-node communication */
-
-	/* use_device_rdma:
-	   Can be set via fi_setopt in API >= 1.18.
-	   User can override default and setopt using environment variable FI_EFA_USE_DEVICE_RDMA (any API version)
-	   When environment sets to true abort() if no hardware support.
-	   When setopt sets to true, return error if no hardware support.
-	   When setopt attempts to conflict with environment variable, return error.
-	   Defaults to true when hardware allows.
-	*/
-	bool use_device_rdma;
-
-	bool sendrecv_in_order_aligned_128_bytes; /**< whether to support in order send/recv of each aligned 128 bytes memory region */
-	bool write_in_order_aligned_128_bytes; /**< whether to support in order write of each aligned 128 bytes memory region */
-	struct efa_proto_pke **pke_vec;
-	/* Work arrays for posting send packets, to avoid stack allocation */
-	struct efa_proto_pke **send_pkt_entry_vec;
-	size_t *send_pkt_entry_vec_data_sizes;
-	size_t send_pkt_entry_vec_size;
-	struct dlist_entry entry;
-	/* the count of opes queued before handshake is made with their peers */
-	size_t ope_queued_before_handshake_cnt;
-	bool homogeneous_peers; /* peers always support the same capabilities in extra_info as this ep */
-	struct fi_info *shm_info;	/* fi_info used to create shm_ep */
-
-	/* track operations with posted packets to ack a remote */
-	struct dlist_entry ope_posted_ack_list;
 };
+
+/* The line numbers hold for release builds; --enable-debug grows util_ep. */
+#if !ENABLE_DEBUG
+EFA_ASSERT_FIELD_STARTS_CACHELINE(struct efa_proto_ep, efa_outstanding_tx_ops);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_outstanding_tx_ops, 9);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_max_outstanding_tx_ops, 9);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_rnr_queued_pkt_cnt, 9);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, rm_full, 9);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, mtu_size, 9);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, msg_prefix_size, 9);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_tx_pkt_pool, 9);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_rx_pkt_pool, 9);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, fi_addr_to_peer_map, 10);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, send_pkt_entry_vec, 10);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, send_pkt_entry_vec_size, 10);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, pke_vec, 10);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_rx_pkts_posted, 10);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_rx_pkts_to_post, 10);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_rx_pkts_held, 10);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, max_data_payload_size, 10);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, ope_queued_list, 11);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, ope_longcts_send_list, 11);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, peer_backoff_list, 11);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, handshake_queued_peer_list, 11);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, progress_ep_entry, 12);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, shm_ep, 12);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, peer_srx_ep, 12);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, fi_addr_to_peer_map_implicit, 12);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, hmem_p2p_opt, 12);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, queued_copy_num, 12);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, blocking_copy_rxe_num, 12);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, handle_resource_management, 12);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, needs_progress, 12);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, shm_permitted, 12);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, use_device_rdma, 12);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, cuda_api_permitted, 12);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, sendrecv_in_order_aligned_128_bytes, 12);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, write_in_order_aligned_128_bytes, 12);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, homogeneous_peers, 12);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, peer_may_have_zcpy_rx, 12);
+EFA_ASSERT_MAX_CACHELINES(struct efa_proto_ep, 23);
+#endif
 
 int efa_proto_ep_flush_queued_blocking_copy_to_hmem(struct efa_proto_ep *ep);
 
