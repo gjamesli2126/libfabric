@@ -4,6 +4,7 @@
 #ifndef EFA_PROTO_CQ_H
 #define EFA_PROTO_CQ_H
 
+#include "efa_cacheline.h"
 #include "efa_cq.h"
 #include "efa_data_path_ops.h"
 #include "efa_thread_annotations.h"
@@ -11,17 +12,43 @@
 
 struct efa_proto_cq {
 	struct efa_cq efa_cq;
+	/* --- cacheline 7 boundary (448 bytes) --- */
 	struct fid_cq *shm_cq;
 	struct dlist_entry ibv_cq_poll_list
 		OFI_TSA_GUARDED_BY(efa_ibv_cq_poll_list_lock_sym);
 	struct ofi_genlock ibv_cq_poll_list_lock;
+	/* --- cacheline 8 boundary (512 bytes) was 8 bytes ago --- */
 	/* list of EPs that have queued work needing progress */
 	struct dlist_entry progress_ep_list
 		OFI_TSA_GUARDED_BY(efa_progress_ep_list_lock_sym);
 	struct ofi_genlock progress_ep_list_lock;
+	/* --- cacheline 9 boundary (576 bytes) was 8 bytes ago --- */
 	size_t entry_size;
 	bool need_to_scan_ep_list;
 };
+
+static_assert(offsetof(struct efa_proto_cq, efa_cq) == 0, "efa_proto_cq.efa_cq must be the first member");
+#if !ENABLE_DEBUG
+#if HAVE_EFA_DATA_PATH_DIRECT
+EFA_ASSERT_FIELD_MAX_CACHELINES(struct efa_proto_cq, efa_cq, 7);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_cq, shm_cq, 7);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_cq, ibv_cq_poll_list, 7);
+EFA_ASSERT_FIELD_MAX_CACHELINES(struct efa_proto_cq, ibv_cq_poll_list_lock, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_cq, progress_ep_list, 8);
+EFA_ASSERT_FIELD_MAX_CACHELINES(struct efa_proto_cq, progress_ep_list_lock, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_cq, entry_size, 9);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_cq, need_to_scan_ep_list, 9);
+#else
+EFA_ASSERT_FIELD_MAX_CACHELINES(struct efa_proto_cq, efa_cq, 6);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_cq, shm_cq, 6);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_cq, ibv_cq_poll_list, 6);
+EFA_ASSERT_FIELD_MAX_CACHELINES(struct efa_proto_cq, ibv_cq_poll_list_lock, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_cq, progress_ep_list, 7);
+EFA_ASSERT_FIELD_MAX_CACHELINES(struct efa_proto_cq, progress_ep_list_lock, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_cq, entry_size, 8);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_cq, need_to_scan_ep_list, 8);
+#endif
+#endif
 
 int efa_proto_cq_open(struct fid_domain *domain, struct fi_cq_attr *attr,
 		    struct fid_cq **cq_fid, void *context);
