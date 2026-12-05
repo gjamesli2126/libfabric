@@ -23,6 +23,8 @@ struct efa_proto_cq {
 	bool need_to_scan_ep_list;
 };
 
+static_assert(offsetof(struct efa_proto_cq, efa_cq) == 0, "efa_proto_cq.efa_cq must be the first member");
+
 int efa_proto_cq_open(struct fid_domain *domain, struct fi_cq_attr *attr,
 		    struct fid_cq **cq_fid, void *context);
 
