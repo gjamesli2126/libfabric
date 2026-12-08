@@ -25,8 +25,11 @@ struct efa_ibv_cq {
 	 */
 	struct efa_data_path_direct_cq data_path_direct;
 #endif
-	enum ibv_cq_ex_type ibv_cq_ex_type;
+	/* --- cacheline 1 boundary (64 bytes) was 16 bytes ago --- */
 	enum context_mode context_mode;
+	/* Members above are used on the hot path. Put new hot path members
+	 * above this line and setup-only members below it. */
+	enum ibv_cq_ex_type ibv_cq_ex_type;
 	struct ibv_comp_channel *channel;
 };
 
@@ -36,6 +39,7 @@ EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_ibv_cq, poll_active, 0);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_ibv_cq, data_path_direct_enabled, 0);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_ibv_cq, unsolicited_write_recv_enabled, 0);
 #if HAVE_EFA_DATA_PATH_DIRECT
+EFA_ASSERT_FIELD_MAX_CACHELINES(struct efa_ibv_cq, data_path_direct, 2);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_ibv_cq, data_path_direct.buffer, 0);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_ibv_cq, data_path_direct.entry_size, 0);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_ibv_cq, data_path_direct.qmask, 0);
@@ -45,6 +49,9 @@ EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_ibv_cq, data_path_direct.cc, 0);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_ibv_cq, data_path_direct.cur_cqe, 0);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_ibv_cq, data_path_direct.cur_qp, 0);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_ibv_cq, data_path_direct.cur_wq, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_ibv_cq, context_mode, 1);
+#else
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_ibv_cq, context_mode, 0);
 #endif
 
 struct efa_ibv_cq_poll_list_entry {
@@ -54,14 +61,18 @@ struct efa_ibv_cq_poll_list_entry {
 
 struct efa_cq {
 	struct efa_ibv_cq ibv_cq;
+	/* --- cacheline 1 boundary (64 bytes) was 32 bytes ago --- */
 	int	(*poll_ibv_cq)(ssize_t cqe_to_progress, struct efa_ibv_cq *ibv_cq);
 	/* Only used by efa-direct cq on util cq bypass path */
 	void (*read_entry)(struct efa_ibv_cq *ibv_cq, void *buf, int opcode);
 	size_t entry_size;
 	struct util_cq util_cq;
-
+	/* --- cacheline 5 boundary (320 bytes) was 48 bytes ago --- */
+	/* Members above are used on the hot path. Put new hot path members
+	 * above this line and setup-only members below it. */
 	char *err_buf;
 	struct fd_signal signal;
+	/* --- cacheline 6 boundary (384 bytes) was 48 bytes ago --- */
 	ofi_atomic32_t nevents;
 	enum fi_wait_obj wait_obj;
 	enum fi_cq_wait_cond wait_cond;
@@ -70,15 +81,20 @@ struct efa_cq {
 static_assert(offsetof(struct efa_cq, ibv_cq) == 0,
 	      "efa_cq.ibv_cq must preserve the IBV CQ cache line layout");
 #if HAVE_EFA_DATA_PATH_DIRECT
+EFA_ASSERT_FIELD_MAX_CACHELINES(struct efa_cq, ibv_cq, 2);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_cq, poll_ibv_cq, 1);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_cq, read_entry, 1);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_cq, entry_size, 1);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_cq, util_cq.domain, 2);
 #else
+EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_cq, ibv_cq, 0);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_cq, poll_ibv_cq, 0);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_cq, read_entry, 0);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_cq, entry_size, 0);
 EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_cq, util_cq.domain, 1);
+#endif
+#if !ENABLE_DEBUG
+EFA_ASSERT_FIELD_MAX_CACHELINES(struct efa_cq, util_cq, 5);
 #endif
 
 extern struct fi_ops_cq efa_cq_ops;
