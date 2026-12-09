@@ -4,6 +4,7 @@
 
 #include "efa_unit_tests.h"
 #include "efa_proto_rma.h"
+#include "efa_proto_mr.h"
 #include "efa_proto_pke_nonreq.h"
 #include "efa_proto_cq.h"
 
@@ -291,6 +292,252 @@ void test_efa_proto_rma_should_write_using_rdma_unsolicited_write_recv_not_match
 	result = test_efa_proto_rma_should_write_using_rdma_helper(
 			ep, peer, &txe, true, false, true, true);
 	assert_false(result);
+}
+
+/**
+ * @brief FI_REMOTE_CQ_DATA above the WQE cap must use the emulated path.
+ *
+ * A writedata larger than one WQE would be segmented into several
+ * WRITE_WITH_IMM WQEs, each delivering its own target CQE with only the
+ * segment length. The selector must return false so the emulated write path
+ * is used, which delivers exactly one FI_REMOTE_CQ_DATA completion.
+ */
+void test_efa_proto_rma_should_write_using_rdma_writedata_above_cap_returns_false(
+		void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_peer peer = {0};
+	struct efa_proto_ope txe = {0};
+	struct efa_proto_ep *ep;
+	size_t max_rdma_size_orig;
+	bool result;
+
+	efa_unit_test_resource_construct(resource, FI_EP_RDM, EFA_FABRIC_NAME);
+	ep = container_of(resource->ep, struct efa_proto_ep,
+			  base_ep.util_ep.ep_fid.fid);
+
+	peer.flags = EFA_PROTO_PEER_HANDSHAKE_RECEIVED;
+	peer.extra_info[0] = EFA_PROTO_EXTRA_FEATURE_RDMA_WRITE |
+			     EFA_PROTO_EXTRA_FEATURE_UNSOLICITED_WRITE_RECV;
+	txe.fi_flags = FI_REMOTE_CQ_DATA;
+	txe.iov_count = 1;
+	txe.rma_iov_count = 1;
+
+	max_rdma_size_orig = efa_proto_ep_domain(ep)->device->max_rdma_size;
+	efa_proto_ep_domain(ep)->device->max_rdma_size = 64;
+
+	/* one byte over the cap: must decline the native write-with-imm path */
+	txe.total_len = 65;
+	result = test_efa_proto_rma_should_write_using_rdma_helper(
+			ep, &peer, &txe, true, true, true, true);
+	assert_false(result);
+
+	efa_proto_ep_domain(ep)->device->max_rdma_size = max_rdma_size_orig;
+}
+
+/**
+ * @brief FI_REMOTE_CQ_DATA at or below the WQE cap still uses write-with-imm.
+ *
+ * A writedata that fits one WQE delivers a single target CQE, so the native
+ * path is correct and preferred.
+ */
+void test_efa_proto_rma_should_write_using_rdma_writedata_at_cap_returns_true(
+		void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_peer peer = {0};
+	struct efa_proto_ope txe = {0};
+	struct efa_proto_ep *ep;
+	size_t max_rdma_size_orig;
+	bool result;
+
+	efa_unit_test_resource_construct(resource, FI_EP_RDM, EFA_FABRIC_NAME);
+	ep = container_of(resource->ep, struct efa_proto_ep,
+			  base_ep.util_ep.ep_fid.fid);
+
+	peer.flags = EFA_PROTO_PEER_HANDSHAKE_RECEIVED;
+	peer.extra_info[0] = EFA_PROTO_EXTRA_FEATURE_RDMA_WRITE |
+			     EFA_PROTO_EXTRA_FEATURE_UNSOLICITED_WRITE_RECV;
+	txe.fi_flags = FI_REMOTE_CQ_DATA;
+	txe.iov_count = 1;
+	txe.rma_iov_count = 1;
+
+	max_rdma_size_orig = efa_proto_ep_domain(ep)->device->max_rdma_size;
+	efa_proto_ep_domain(ep)->device->max_rdma_size = 64;
+
+	/* exactly the cap: one WQE, one target CQE, native path is fine */
+	txe.total_len = 64;
+	result = test_efa_proto_rma_should_write_using_rdma_helper(
+			ep, &peer, &txe, true, true, true, true);
+	assert_true(result);
+
+	efa_proto_ep_domain(ep)->device->max_rdma_size = max_rdma_size_orig;
+}
+
+/**
+ * @brief A FI_WRITE-only source MR must not select a read based write.
+ *
+ * The emulated read based write protocol has the peer RDMA-read the source
+ * buffer, which a FI_WRITE-only MR does not permit. The selector must decline
+ * it (so a send based protocol is used) yet still allow it for a source MR
+ * that grants remote read.
+ */
+void test_efa_proto_rma_should_write_using_longread_write_only_mr(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_peer peer = {0};
+	struct efa_proto_ope txe = {0};
+	struct efa_proto_mr mr = {0};
+	struct efa_proto_ep *ep;
+	uint32_t caps_orig;
+
+	efa_unit_test_resource_construct(resource, FI_EP_RDM, EFA_FABRIC_NAME);
+	ep = container_of(resource->ep, struct efa_proto_ep,
+			  base_ep.util_ep.ep_fid.fid);
+
+	caps_orig = g_efa_selected_device_list[0].device_caps;
+	g_efa_selected_device_list[0].device_caps |= EFADV_DEVICE_ATTR_CAPS_RDMA_READ;
+	ep->use_device_rdma = true;
+	ep->homogeneous_peers = true;
+	ep->extra_info[0] |= EFA_PROTO_EXTRA_FEATURE_RDMA_READ;
+
+	txe.desc[0] = &mr;
+	txe.iov_count = 1;
+	txe.rma_iov_count = 1;
+	txe.total_len = 1024;
+
+	/* FI_WRITE-only source MR: declined regardless of p2p / rdma-read. */
+	mr.has_remote_read = false;
+	assert_false(efa_proto_rma_should_write_using_longread(ep, &txe, &peer,
+							       true));
+
+	/* Source MR that grants remote read: not vetoed by the MR gate. */
+	mr.has_remote_read = true;
+	assert_true(efa_proto_rma_should_write_using_longread(ep, &txe, &peer,
+							      true));
+
+	g_efa_selected_device_list[0].device_caps = caps_orig;
+}
+
+/*
+ * Commit 1: a plain segmented device write queued before the handshake that
+ * partially posts must resume from submitted progress on the next repost, not
+ * re-post already-sent segments (EFA_PROTO_TXE_WRITE_PREPARED).
+ */
+void test_efa_proto_rma_deferred_write_resume(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_ep *ep;
+	struct efa_proto_peer *peer;
+	struct efa_unit_test_buff send_buff;
+	struct iovec iov;
+	struct fi_msg_rma msg = {0};
+	struct fi_rma_iov rma_iov;
+	struct efa_proto_ope *txe = NULL, *iter;
+	struct efa_proto_pke *seg_pke;
+	struct efa_ep_addr raw_addr;
+	size_t raw_addr_len = sizeof(raw_addr);
+	size_t max_rdma_size_orig;
+	fi_addr_t addr;
+	void *desc;
+	uint64_t seg_wr[2];
+	int ret;
+
+	if (!efa_device_support_rdma_write()) {
+		skip();
+		return;
+	}
+
+	efa_unit_test_resource_construct_rdm_shm_disabled(resource);
+	ep = container_of(resource->ep, struct efa_proto_ep,
+			  base_ep.util_ep.ep_fid);
+
+	ret = fi_getname(&resource->ep->fid, &raw_addr, &raw_addr_len);
+	assert_int_equal(ret, 0);
+	raw_addr.qpn = 1;
+	raw_addr.qkey = 0x1234;
+	ret = fi_av_insert(resource->av, &raw_addr, 1, &addr, 0, NULL);
+	assert_int_equal(ret, 1);
+
+	peer = efa_proto_ep_get_peer_explicit(ep, addr);
+	peer->extra_info[0] |= EFA_PROTO_EXTRA_FEATURE_RDMA_WRITE |
+			       EFA_PROTO_EXTRA_FEATURE_RDMA_READ |
+			       EFA_PROTO_EXTRA_FEATURE_UNSOLICITED_WRITE_RECV;
+	ep->use_device_rdma = true;
+
+	/* Force a 2-segment device write: 128 bytes with max_rdma_size 64. */
+	max_rdma_size_orig = efa_proto_ep_domain(ep)->device->max_rdma_size;
+	efa_proto_ep_domain(ep)->device->max_rdma_size = 64;
+
+	/*
+	 * No handshake received yet -> the write is queued before handshake.
+	 * Set REQ_SENT so efa_proto_ep_trigger_handshake() short-circuits and
+	 * posts no zero-byte probe RTW (HANDSHAKE_SENT alone does not suppress
+	 * it): the test then sees only the write's own payload WQEs.
+	 */
+	peer->flags &= ~EFA_PROTO_PEER_HANDSHAKE_RECEIVED;
+	peer->flags |= EFA_PROTO_PEER_HANDSHAKE_SENT | EFA_PROTO_PEER_REQ_SENT;
+
+	g_efa_unit_test_mocks.efa_qp_post_write =
+		&efa_mock_efa_qp_post_write_return_mock;
+	will_return(efa_mock_efa_qp_post_write_return_mock, 0);
+	will_return(efa_mock_efa_qp_post_write_return_mock, 0);
+
+	efa_unit_test_buff_construct(&send_buff, resource, 128);
+	desc = fi_mr_desc(send_buff.mr);
+	iov.iov_base = send_buff.buff;
+	iov.iov_len = 128;
+	rma_iov.addr = 0x8000;
+	rma_iov.len = 128;
+	rma_iov.key = 0x55;
+	efa_unit_test_construct_msg_rma(&msg, &iov, &desc, 1, addr, &rma_iov, 1,
+					NULL, 0);
+
+	/* Plain device write (no FI_REMOTE_CQ_DATA) queued before handshake. */
+	ret = fi_writemsg(resource->ep, &msg, 0);
+	assert_int_equal(ret, 0);
+	dlist_foreach_container(&ep->base_ep.ope_list, struct efa_proto_ope,
+				iter, ep_entry) {
+		if (iter->type == EFA_PROTO_TXE) {
+			txe = iter;
+			break;
+		}
+	}
+	assert_non_null(txe);
+	assert_true(txe->internal_flags & EFA_PROTO_OPE_QUEUED_BEFORE_HANDSHAKE);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 0);
+
+	/* Handshake arrives; one free tx slot forces a partial post. */
+	peer->flags |= EFA_PROTO_PEER_HANDSHAKE_RECEIVED;
+	ep->efa_outstanding_tx_ops = ep->efa_max_outstanding_tx_ops - 1;
+	ret = efa_proto_ope_process_queued_ope(txe);
+	assert_int_equal(ret, -FI_EAGAIN);
+	assert_int_equal(txe->bytes_write_submitted, 64);
+	assert_true(txe->internal_flags & EFA_PROTO_TXE_WRITE_PREPARED);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 1); /* only segment 1 */
+	seg_wr[0] = (uint64_t) g_ibv_submitted_wr_id_vec[0];
+
+	/* Free a tx slot (without completing segment 1 yet) and resume: only
+	 * segment 2 is posted, resuming from submitted progress. */
+	ep->efa_outstanding_tx_ops = ep->efa_max_outstanding_tx_ops - 1;
+	ret = efa_proto_ope_process_queued_ope(txe);
+	assert_int_equal(ret, 0);
+	assert_int_equal(txe->bytes_write_submitted, 128);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 2); /* no duplicate seg 1 */
+	seg_wr[1] = (uint64_t) g_ibv_submitted_wr_id_vec[1];
+
+	/* Complete both segments; the txe is released after the last. */
+	seg_pke = efa_proto_cq_get_pke_from_wr_id_solicited(seg_wr[0]);
+	efa_proto_ep_record_tx_op_completed(ep, seg_pke);
+	efa_proto_pke_handle_rma_completion(seg_pke);
+	seg_pke = efa_proto_cq_get_pke_from_wr_id_solicited(seg_wr[1]);
+	efa_proto_ep_record_tx_op_completed(ep, seg_pke);
+	efa_proto_pke_handle_rma_completion(seg_pke);
+	assert_int_equal(efa_unit_test_get_ope_list_length(ep, EFA_PROTO_TXE), 0);
+	assert_int_equal(peer->efa_outstanding_tx_ops, 0);
+
+	efa_proto_ep_domain(ep)->device->max_rdma_size = max_rdma_size_orig;
+	efa_unit_test_buff_destruct(&send_buff);
 }
 
 /* RDM 0-byte operation tests */

@@ -10,6 +10,7 @@
 #include "efa_proto_fabric.h"
 #include "efa_proto_msg.h"
 #include "efa_proto_rma.h"
+#include "efa_proto_mr.h"
 #include "efa_proto_proto.h"
 #include "efa_proto_pke_cmd.h"
 #include "efa_cntr.h"
@@ -506,6 +507,19 @@ bool efa_proto_rma_should_write_using_longread(struct efa_proto_ep *ep,
 					     struct efa_proto_peer *peer,
 					     bool use_p2p)
 {
+	/*
+	 * The peer RDMA-reads the source buffer, so a user-supplied source MR
+	 * must grant remote read. A FI_WRITE-only MR registered for a write
+	 * does not (the device write path needs no remote-read access), so a
+	 * read based write protocol would fail at the target. Decline here so
+	 * a send based protocol (long CTS write) is chosen instead, honoring
+	 * the caller's MR contract. A desc the provider registers itself for
+	 * this transfer always asks for remote read, so it is not affected.
+	 */
+	if (txe->desc[0] &&
+	    !((struct efa_proto_mr *) txe->desc[0])->has_remote_read)
+		return false;
+
 	return use_p2p &&
 	       efa_proto_interop_rdma_read(ep, peer) &&
 	       (txe->desc[0] || efa_is_cache_available(efa_proto_ep_proto_domain(ep)));
@@ -599,7 +613,16 @@ ssize_t efa_proto_rma_post_write(struct efa_proto_ep *ep, struct efa_proto_ope *
 	if (txe->proto)
 		return efa_proto_rma_post_write_proto(ep, txe, txe->proto);
 
-	efa_proto_ope_prepare_to_post_write(txe);
+	/*
+	 * Prepare the write only the first time. A device write that was
+	 * queued before a handshake can partially post, return -FI_EAGAIN and
+	 * get reposted from here; re-running prepare would reset
+	 * bytes_write_submitted to 0 and re-post segments already in flight.
+	 * EFA_PROTO_TXE_WRITE_PREPARED, set by efa_proto_ope_prepare_to_post_write(),
+	 * makes the retry resume from bytes_write_submitted instead.
+	 */
+	if (!(txe->internal_flags & EFA_PROTO_TXE_WRITE_PREPARED))
+		efa_proto_ope_prepare_to_post_write(txe);
 	return efa_proto_ope_post_remote_write(txe);
 }
 

@@ -14,6 +14,13 @@ struct efa_proto_mr {
 	struct efa_mr		efa_mr;
 	bool			inserted_to_mr_map;
 	bool			needs_sync;
+	/*
+	 * Whether the device MR was granted IBV_ACCESS_REMOTE_READ, i.e. a peer
+	 * may RDMA-read this region. Read when selecting a read based emulated
+	 * write protocol so a FI_WRITE-only source MR falls back to a send
+	 * based protocol instead of failing. Fits the padding after needs_sync.
+	 */
+	bool			has_remote_read;
 	/* RDM-specific HMEM data handle */
 	void			*hmem_data;
 	/* RDM-specific flags */

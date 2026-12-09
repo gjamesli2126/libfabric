@@ -1880,6 +1880,7 @@ void efa_proto_ope_prepare_to_post_write(struct efa_proto_ope *ope)
 	ope->bytes_write_total_len = local_iov_len;
 	ope->bytes_write_submitted = 0;
 	ope->bytes_write_completed = 0;
+	ope->internal_flags |= EFA_PROTO_TXE_WRITE_PREPARED;
 }
 
 /**
@@ -2113,7 +2114,7 @@ int efa_proto_ope_post_remote_write(struct efa_proto_ope *ope)
 		efa_proto_ope_try_fill_desc(ope, 0, FI_WRITE);
 
 	assert(ope->bytes_write_submitted < ope->bytes_write_total_len);
-	max_write_once_len = MIN(efa_env.efa_write_segment_size, efa_proto_ep_domain(ep)->device->max_rdma_size);
+	max_write_once_len = efa_proto_rma_write_wqe_cap(ep);
 
 	assert(max_write_once_len > 0);
 
