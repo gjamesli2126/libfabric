@@ -1256,7 +1256,7 @@ int efa_cq_open(struct fid_domain *domain_fid, struct fi_cq_attr *attr,
 	struct fi_cq_attr tmp_attr;
 	int err, retv;
 
-	if (ofi_memalign((void **) &cq, EFA_MEM_ALIGNMENT, sizeof(*cq))) {
+	if (ofi_memalign((void **) &cq, _Alignof(struct efa_cq), sizeof(*cq))) {
 		EFA_WARN(FI_LOG_CQ, "Failed to allocate memory for CQ\n");
 		return -FI_ENOMEM;
 	}

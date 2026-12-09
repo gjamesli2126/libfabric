@@ -125,18 +125,6 @@ struct efa_data_path_direct_cq {
 	uint8_t cmd_sn;
 };
 
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_cq, buffer, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_cq, entry_size, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_cq, qmask, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_cq, phase, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_cq, consumed_cnt, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_cq, cc, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_cq, cur_cqe, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_cq, cur_qp, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_cq, cur_wq, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_cq, db, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_cq, cmd_sn, 0);
-
 EFA_ASSERT_MAX_CACHELINES(struct efa_data_path_direct_cq, 1);
 
 /**

@@ -1463,7 +1463,7 @@ int efa_proto_cq_open(struct fid_domain *domain, struct fi_cq_attr *attr,
 	struct fi_peer_cq_context peer_cq_context = {0};
 	struct fi_efa_cq_init_attr efa_cq_init_attr = {0};
 
-	if (ofi_memalign((void **) &cq, EFA_MEM_ALIGNMENT, sizeof(*cq)))
+	if (ofi_memalign((void **) &cq, _Alignof(struct efa_proto_cq), sizeof(*cq)))
 		return -FI_ENOMEM;
 	memset(cq, 0, sizeof(*cq));
 
