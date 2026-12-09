@@ -359,6 +359,17 @@ void efa_proto_rxe_release_internal(struct efa_proto_ope *rxe);
  * of an efa_proto_ope*/
 
 /**
+ * @brief Set once efa_proto_ope_prepare_to_post_write() has run for a txe.
+ *
+ * A device write queued before a handshake can partially post and return
+ * -FI_EAGAIN, staying queued for a later retry. The retry must resume from
+ * bytes_write_submitted; it must not re-run efa_proto_ope_prepare_to_post_write(),
+ * which resets bytes_write_submitted to 0 and would re-post segments that
+ * already went out. This flag tells a repost that preparation already happened.
+ */
+#define EFA_PROTO_TXE_WRITE_PREPARED		BIT_ULL(0)
+
+/**
  * @brief indicate an ope's receive has been cancel
  *
  * @todo: In future we will send RECV_CANCEL signal to sender,
