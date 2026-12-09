@@ -700,6 +700,7 @@ int efa_proto_pke_write(struct efa_proto_pke *pkt_entry)
 	struct efa_ah *ah;
 	uint32_t qpn, qkey;
 	uint64_t cq_data = 0;
+	uint64_t post_flags;
 	uint64_t wr_id;
 
 	ep = pkt_entry->ep;
@@ -729,7 +730,17 @@ int efa_proto_pke_write(struct efa_proto_pke *pkt_entry)
 
 	wr_id = efa_proto_pke_get_wr_id(pkt_entry);
 
-	if (txe->fi_flags & FI_REMOTE_CQ_DATA) {
+	/*
+	 * A notified write sends plain RDMA writes: mask FI_REMOTE_CQ_DATA out
+	 * of the posted flags so no segment carries immediate data (the single
+	 * target completion is produced by the NOTIFY packet). The logical
+	 * txe->fi_flags and cq_entry.data keep their values.
+	 */
+	post_flags = txe->fi_flags;
+	if (txe->internal_flags & EFA_PROTO_TXE_WRITE_NOTIFY)
+		post_flags &= ~FI_REMOTE_CQ_DATA;
+
+	if (post_flags & FI_REMOTE_CQ_DATA) {
 		/* assert that we are sending the entire buffer as a
 			   single IOV when immediate data is also included. */
 		assert(len == txe->bytes_write_total_len);
@@ -741,7 +752,7 @@ int efa_proto_pke_write(struct efa_proto_pke *pkt_entry)
 	sge.lkey = ((struct efa_mr *)desc)->lkey;
 
 	err = efa_qp_post_write(qp, &sge, 1, NULL, false, remote_key, remote_buf, wr_id,
-				cq_data, txe->fi_flags, ah, qpn, qkey, NULL);
+				cq_data, post_flags, ah, qpn, qkey, NULL);
 
 #if ENABLE_DEBUG
 	dlist_insert_tail(&pkt_entry->dbg_entry, &ep->tx_pkt_list);

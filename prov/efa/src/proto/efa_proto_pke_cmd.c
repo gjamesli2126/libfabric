@@ -571,6 +571,15 @@ void efa_proto_pke_proc_received(struct efa_proto_pke *pkt_entry)
 	case EFA_PROTO_PEER_ERROR_PKT:
 		efa_proto_pke_handle_peer_error_recv(pkt_entry);
 		return;
+	case EFA_PROTO_WRITE_CHECK_PKT:
+		efa_proto_pke_handle_write_check_recv(pkt_entry);
+		return;
+	case EFA_PROTO_WRITE_CHECK_RSP_PKT:
+		efa_proto_pke_handle_write_check_rsp_recv(pkt_entry);
+		return;
+	case EFA_PROTO_WRITE_NOTIFY_PKT:
+		efa_proto_pke_handle_write_notify_recv(pkt_entry);
+		return;
 	default:
 		EFA_WARN(FI_LOG_CQ,
 			"invalid control pkt type %d\n",

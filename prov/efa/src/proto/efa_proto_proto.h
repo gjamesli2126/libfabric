@@ -131,9 +131,21 @@ struct efa_proto_proto {
 
 static inline bool efa_proto_txe_releases_on_error(const struct efa_proto_ope *txe)
 {
-	return txe->state == EFA_PROTO_OPE_ERR && txe->proto &&
-	       txe->proto->release_txe_on_error &&
-	       !(txe->internal_flags & EFA_PROTO_OPE_PEER_ABORT_PENDING);
+	if (txe->state != EFA_PROTO_OPE_ERR ||
+	    (txe->internal_flags & EFA_PROTO_OPE_PEER_ABORT_PENDING))
+		return false;
+
+	/*
+	 * A notified write carries its payload on plain RDMA writes with
+	 * txe->proto == NULL, so it has no protocol release hook. When it
+	 * errors it must still be freed once its own WRs (payload segments,
+	 * CHECK or NOTIFY) drain, so treat it like a protocol that releases on
+	 * error.
+	 */
+	if (txe->internal_flags & EFA_PROTO_TXE_WRITE_NOTIFY)
+		return true;
+
+	return txe->proto && txe->proto->release_txe_on_error;
 }
 
 #define EFA_PROTO_PROTO_DEF(_name, ...) \

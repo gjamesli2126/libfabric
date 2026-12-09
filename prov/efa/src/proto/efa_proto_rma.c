@@ -87,6 +87,8 @@ static void efa_proto_rma_txe_init(struct efa_proto_ep *ep,
 	txe->fi_flags = efa_proto_msg_get_tx_flags(ep, fi_flags);
 	txe->proto = NULL;
 	txe->req_pkt_type = 0;
+	/* choosing the protocol can set EFA_PROTO_TXE_WRITE_NOTIFY */
+	txe->internal_flags = 0;
 	txe->rma_iov_count = msg_rma->rma_iov_count;
 	memcpy(txe->rma_iov, msg_rma->rma_iov,
 	       sizeof(struct fi_rma_iov) * msg_rma->rma_iov_count);
@@ -104,6 +106,9 @@ static void efa_proto_rma_txe_fill(struct efa_proto_ope *txe,
 				 uint32_t op, uint64_t fi_flags,
 				 uint32_t internal_flags)
 {
+	/* Keep the notified write decision made before construction */
+	internal_flags |= txe->internal_flags & EFA_PROTO_TXE_WRITE_NOTIFY;
+
 	efa_proto_txe_construct_common(txe, ep, peer, msg, op, fi_flags,
 				     internal_flags);
 	/* efa_proto_txe_construct_common() clears the remote iov count */
@@ -590,6 +595,17 @@ ssize_t efa_proto_rma_choose_write_protocol(struct efa_proto_ep *ep,
 	if (efa_proto_rma_should_write_using_rdma(ep, txe, txe->peer, use_p2p))
 		return 0;
 
+	/*
+	 * Above the WQE cap, a negotiated writedata uses the native notified
+	 * write (plain RDMA writes + one NOTIFY). txe->proto stays NULL; the
+	 * EFA_PROTO_TXE_WRITE_NOTIFY flag drives efa_proto_rma_post_write().
+	 */
+	if (efa_proto_rma_should_write_notified(ep, txe, txe->peer, use_p2p)) {
+		/* efa_proto_rma_txe_fill() keeps this flag */
+		txe->internal_flags |= EFA_PROTO_TXE_WRITE_NOTIFY;
+		return 0;
+	}
+
 	/* Use a registered write protocol if one applies. */
 	efa_proto_proto_select_emulated_write_protocol(ep, txe->peer, txe,
 						     use_p2p, &proto);
@@ -612,6 +628,16 @@ ssize_t efa_proto_rma_post_write(struct efa_proto_ep *ep, struct efa_proto_ope *
 {
 	if (txe->proto)
 		return efa_proto_rma_post_write_proto(ep, txe, txe->proto);
+
+	/*
+	 * A notified write posts its CHECK first and no payload WQE yet; the
+	 * payload is posted from efa_proto_txe_continue_notified_write() once the
+	 * target accepts. Return -FI_EAGAIN instead of queueing the CHECK: both
+	 * callers handle it, and a queued-before-handshake repost runs while the
+	 * txe is still on ope_queued_list.
+	 */
+	if (txe->internal_flags & EFA_PROTO_TXE_WRITE_NOTIFY)
+		return efa_proto_ope_post_ctrl(txe, EFA_PROTO_WRITE_CHECK_PKT);
 
 	/*
 	 * Prepare the write only the first time. A device write that was

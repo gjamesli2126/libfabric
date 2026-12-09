@@ -77,6 +77,7 @@ Chapter 4 "extra features/requests" describes the extra features/requests define
  *  Section 4.9 describe the extra feature: Unsolicited write recv.
 
  *  Section 4.10 describe the extra feature: Peer error packet (peer-abort handling).
+ *  Section 4.11 describe the extra feature: Notified write (one completion for segmented writedata).
 
 Chapter 5 "What's not covered?" describes the contents that are intentionally left out of
 this document because they are considered "implementation details".
@@ -179,6 +180,9 @@ Table: 1.2 A list of packet type IDs
 | 10              | `RECEIPT`           | Receipt                   | non-REQ  | delivery complete (DC)         |
 | 11              | `READ_NACK`         | Read Nack packet          | non-REQ  | Long read and runting read nack protocols         |
 | 12              | `PEER_ERROR`        | Peer Error packet         | non-REQ  | Peer-abort handling for two-sided long protocols (Section 4.10) |
+| 13              | `WRITE_CHECK`       | Notified write check request | non-REQ | Notified write (Section 4.11) |
+| 14              | `WRITE_CHECK_RSP`   | Notified write check response | non-REQ | Notified write (Section 4.11) |
+| 15              | `WRITE_NOTIFY`      | Notified write completion notification | non-REQ | Notified write (Section 4.11) |
 | 64              | `EAGER_MSGRTM`      | Eager non-tagged Request To Message       | REQ  | eager message |
 | 65              | `EAGER_TAGRTM`      | Eager tagged Request To Message           | REQ  | eager message |
 | 66              | `MEDIUM_MSGRTM`     | Medium non-tagged Request To Message      | REQ  | medium message |
@@ -337,6 +341,7 @@ Table: 2.1 a list of extra features/requests
 | 7  | User recv QP            | extra feature & request| libfabric 1.22.0 | _(legacy, see Section 4.8)_ |
 | 8  | Unsolicited write recv  | extra feature | libfabric 1.22.0 | Section 4.9 |
 | 9  | Peer error packet       | extra feature | libfabric 2.7    | Section 4.10 |
+| 10 | Notified write          | extra feature | libfabric 2.9    | Section 4.11 |
 
 How does protocol v4 maintain backward compatibility when extra features/requests are introduced?
 
@@ -952,9 +957,14 @@ The device splits a write larger than a single work-queue entry (at most
 `min(write segment size (1 GiB), device max RDMA size)`) into several segments, and a
 write-with-immediate segment delivers one responder CQ entry per segment, each reporting only the
 segment length. To keep the responder's one-completion contract, the native write-with-immediate
-path is used only when the whole payload fits a single work-queue entry; a larger
-`FI_REMOTE_CQ_DATA` write falls back to an emulated write subprotocol, which delivers exactly one
-responder CQ entry carrying the full length and the CQ data.
+path is used only when the whole payload fits a single work-queue entry.
+
+A larger `FI_REMOTE_CQ_DATA` write uses the **notified write** extra feature (Section 4.11, feature
+bit 10) when the peer advertises it and the device supports RDMA write over p2p: the sender moves the
+payload with plain (no-immediate) RDMA write segments and then sends one `WRITE_NOTIFY` control
+packet, so the responder still writes exactly one CQ entry with the full length and the CQ data. If
+the feature is not negotiated (or the target declines, see Section 4.11), the write falls back to an
+emulated write subprotocol, which also delivers exactly one responder CQ entry.
 
 (In fact, there is another exception to this rule: which is if a provider claims support for the
 `FI_RMA_EVENT` capability. The provider will need to write a CQ entry for any one-sided operation
@@ -1826,6 +1836,43 @@ Both directions may also decide immediately, without a handshake, for
 the loopback case and under `FI_OPT_EFA_HOMOGENEOUS_PEERS` -- the
 user's contract that all peers run the same software with identical
 capabilities.
+
+### 4.11 Notified write
+
+The notified write is only selected for a single-iov `FI_REMOTE_CQ_DATA` write above the WQE cap,
+and never for `FI_DELIVERY_COMPLETE` (which stays on the DC protocols) or `FI_INJECT`. The sender
+requires the peer's handshake to advertise the feature; unlike other features,
+`FI_OPT_EFA_HOMOGENEOUS_PEERS` does not imply support, and a write to a peer whose support is
+unknown uses the emulated fallback. A sender without this feature still splits such a write into
+write-with-immediate segments, so the sender must be upgraded to get one completion.
+
+Three non-REQ control packets carry it (always with the connid header, since they are only sent
+after the handshake); their fixed-width layouts are defined in `efa_proto_protocol.h`:
+
+* `WRITE_CHECK` (13, sender → target, before any payload WQE): sender connid, `send_id` (sender txe
+  id), `target_addr`, `length` (full payload, 64-bit), `target_key`.
+* `WRITE_CHECK_RSP` (14, target → sender): target connid, echoed `send_id`, `status` (0 accept,
+  non-zero decline).
+* `WRITE_NOTIFY` (15, sender → target, after every segment completed): sender connid, `target_addr`,
+  `length`, `target_key`, `cq_data`.
+
+Flow: the sender posts `WRITE_CHECK` first and moves no payload yet. The target runs a visibility
+check on `[target_addr, target_addr+length)` and replies with `WRITE_CHECK_RSP`. The sender waits
+for both the `WRITE_CHECK_RSP` and the `WRITE_CHECK` send completion (they are unordered), then:
+on accept, posts the payload as plain RDMA write segments (resuming from submitted progress on
+backpressure) and sends one `WRITE_NOTIFY` after the last segment completes, reporting the sender's
+TX completion only when that `WRITE_NOTIFY` send completes; on decline, switches the operation to an
+emulated write subprotocol. The target writes its single CQ entry when the `WRITE_NOTIFY` arrives
+(re-running the visibility check; a failed re-check yields an error CQ entry). The CQ entry has
+the flags `FI_RMA | FI_REMOTE_WRITE | FI_REMOTE_CQ_DATA`, the full length and the CQ data within
+the advertised 4-byte width, like the write-with-immediate entry. A failed segment or an
+operation that has already failed never triggers the notification.
+
+Scope / visibility: the target accepts only a **strict-ordering host-memory** remote-write MR, so
+that TX completion of the plain writes orders the later `WRITE_NOTIFY` and the payload is visible
+when the one completion is written. A target MR that is relaxed-ordering
+(`FI_MR_RELAXED_ORDERING` / `FI_EFA_MR_RELAXED_ORDERING`) or `FI_HMEM`, or that cannot be verified,
+is declined, and the write falls back to emulation.
 
 ## 5. What's not covered?
 

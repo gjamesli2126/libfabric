@@ -2,9 +2,12 @@
 /* SPDX-FileCopyrightText: Copyright Amazon.com, Inc. or its affiliates. All rights reserved. */
 
 #include "efa.h"
+#include "efa_cq.h"
 
 #include "efa_proto_msg.h"
 #include "efa_cntr.h"
+#include "efa_proto_cq.h"
+#include "efa_proto_mr.h"
 #include "efa_proto_pke_cmd.h"
 #include "efa_proto_pke_utils.h"
 #include "efa_proto_pke_nonreq.h"
@@ -754,6 +757,34 @@ ssize_t efa_proto_pke_handle_rma_completion(struct efa_proto_pke *context_pkt_en
 		txe = context_pkt_entry->ope;
 		txe->bytes_write_completed += rma_context_pkt->seg_size;
 		if (txe->bytes_write_completed == txe->bytes_write_total_len) {
+			/*
+			 * Notified write: every payload segment landed, so ask
+			 * the target to write its single completion with NOTIFY.
+			 * Do not report the TX completion or release yet -- that
+			 * happens on the NOTIFY send completion. Skip when the
+			 * txe errored or its completion was already suppressed
+			 * (immediate partial-post clamp), and guard so NOTIFY is
+			 * sent exactly once.
+			 */
+			if ((txe->internal_flags & EFA_PROTO_TXE_WRITE_NOTIFY) &&
+			    !(txe->internal_flags & EFA_PROTO_TXE_WRITE_NOTIFY_SENT) &&
+			    txe->state != EFA_PROTO_OPE_ERR &&
+			    !(txe->internal_flags & EFA_PROTO_TXE_NO_COMPLETION)) {
+				ssize_t nerr;
+
+				txe->internal_flags |= EFA_PROTO_TXE_WRITE_NOTIFY_SENT;
+				nerr = efa_proto_ope_post_send_or_queue(
+					txe, EFA_PROTO_WRITE_NOTIFY_PKT);
+				if (OFI_UNLIKELY(nerr)) {
+					EFA_WARN(FI_LOG_CQ,
+						 "Posting of WRITE_NOTIFY failed, tx_id %u: %s\n",
+						 txe->tx_id, fi_strerror(-nerr));
+					if (!efa_proto_txe_handle_error(
+						    txe, -nerr, FI_EFA_ERR_PKT_POST))
+						efa_proto_txe_release_error_if_drained(txe);
+				}
+				break;
+			}
 			if (txe->fi_flags & FI_COMPLETION)
 				efa_proto_txe_report_completion(txe);
 			else if (!(txe->internal_flags & EFA_PROTO_TXE_NO_COUNTER))
@@ -1174,6 +1205,317 @@ void efa_proto_pke_handle_peer_error_recv(struct efa_proto_pke *pkt_entry)
 	return;
 
 out:
+	efa_proto_pke_release_rx(pkt_entry);
+}
+
+/* Notified-write control packets: WRITE_CHECK / WRITE_CHECK_RSP / WRITE_NOTIFY */
+
+/**
+ * @brief Target check for a notified write.
+ *
+ * The region [addr, addr+len) must be a registered remote-write target that is
+ * a strict-ordering host-memory MR, so that TX completion of the plain writes
+ * orders the later NOTIFY and the payload is visible when the one completion is
+ * written. Anything else (no MR, HMEM, relaxed ordering) is declined to keep
+ * the operation on the safe emulated fallback.
+ */
+bool efa_proto_write_notify_target_ok(struct efa_proto_ep *ep,
+				    uint64_t addr, uint64_t len,
+				    uint64_t key)
+{
+	struct ofi_mr_map *map = &efa_proto_ep_domain(ep)->util_domain.mr_map;
+	struct efa_rma_iov rma = { .addr = addr, .len = len, .key = key };
+	void *context = NULL;
+	struct efa_mr *efa_mr;
+	struct efa_proto_mr *proto_mr;
+	bool ok;
+	int ret;
+
+	ofi_genlock_lock(&efa_proto_ep_domain(ep)->util_domain.lock);
+	ret = ofi_mr_map_verify(map, (uintptr_t *)(&rma.addr), rma.len, rma.key,
+				FI_REMOTE_WRITE, &context);
+	if (ret) {
+		ofi_genlock_unlock(&efa_proto_ep_domain(ep)->util_domain.lock);
+		EFA_INFO(FI_LOG_EP_CTRL,
+			 "notified write target check failed (%s), addr %lx key %lu\n",
+			 fi_strerror(-ret), (unsigned long) addr,
+			 (unsigned long) key);
+		return false;
+	}
+
+	efa_mr = context;
+	proto_mr = (struct efa_proto_mr *) context;
+	ok = (efa_mr->iface == FI_HMEM_SYSTEM) &&
+	     !(proto_mr->flags & (FI_MR_RELAXED_ORDERING | FI_EFA_MR_RELAXED_ORDERING));
+	ofi_genlock_unlock(&efa_proto_ep_domain(ep)->util_domain.lock);
+
+	if (!ok)
+		EFA_INFO(FI_LOG_EP_CTRL,
+			 "notified write declined: target MR not strict host memory "
+			 "(iface %d, flags 0x%lx)\n",
+			 (int) efa_mr->iface, (unsigned long) proto_mr->flags);
+	return ok;
+}
+
+int efa_proto_pke_init_write_check(struct efa_proto_pke *pkt_entry,
+				 struct efa_proto_ope *txe)
+{
+	struct efa_proto_write_check_hdr *hdr =
+		efa_proto_pke_get_write_check_hdr(pkt_entry);
+
+	hdr->type = EFA_PROTO_WRITE_CHECK_PKT;
+	hdr->version = EFA_PROTO_PROTOCOL_VERSION;
+	hdr->flags = EFA_PROTO_PKT_CONNID_HDR;
+	hdr->connid = efa_proto_ep_raw_addr(txe->ep)->qkey;
+	hdr->send_id = txe->tx_id;
+	hdr->reserved = 0;
+	hdr->target_addr = txe->rma_iov[0].addr;
+	hdr->length = txe->total_len;
+	hdr->target_key = txe->rma_iov[0].key;
+	pkt_entry->pkt_size = sizeof(struct efa_proto_write_check_hdr);
+	pkt_entry->peer = txe->peer;
+	efa_proto_pke_set_ope(pkt_entry, txe);
+	pkt_entry->handle_pke = &efa_proto_pke_handle_write_check_send_completion;
+	return 0;
+}
+
+int efa_proto_pke_init_write_check_rsp(struct efa_proto_pke *pkt_entry,
+				     struct efa_proto_ope *rxe)
+{
+	struct efa_proto_write_check_rsp_hdr *hdr =
+		efa_proto_pke_get_write_check_rsp_hdr(pkt_entry);
+
+	hdr->type = EFA_PROTO_WRITE_CHECK_RSP_PKT;
+	hdr->version = EFA_PROTO_PROTOCOL_VERSION;
+	hdr->flags = EFA_PROTO_PKT_CONNID_HDR;
+	hdr->connid = efa_proto_ep_raw_addr(rxe->ep)->qkey;
+	hdr->send_id = rxe->tx_id; /* sender's txe id, stored at CHECK recv */
+	hdr->status = (rxe->internal_flags & EFA_PROTO_RXE_WRITE_CHECK_DECLINE) ?
+			      FI_EOPNOTSUPP : 0;
+	pkt_entry->pkt_size = sizeof(struct efa_proto_write_check_rsp_hdr);
+	pkt_entry->peer = rxe->peer;
+	efa_proto_pke_set_ope(pkt_entry, rxe);
+	pkt_entry->handle_pke = &efa_proto_pke_handle_write_check_rsp_send_completion;
+	return 0;
+}
+
+int efa_proto_pke_init_write_notify(struct efa_proto_pke *pkt_entry,
+				  struct efa_proto_ope *txe)
+{
+	struct efa_proto_write_notify_hdr *hdr =
+		efa_proto_pke_get_write_notify_hdr(pkt_entry);
+
+	hdr->type = EFA_PROTO_WRITE_NOTIFY_PKT;
+	hdr->version = EFA_PROTO_PROTOCOL_VERSION;
+	hdr->flags = EFA_PROTO_PKT_CONNID_HDR;
+	hdr->connid = efa_proto_ep_raw_addr(txe->ep)->qkey;
+	hdr->target_addr = txe->rma_iov[0].addr;
+	hdr->length = txe->total_len;
+	hdr->target_key = txe->rma_iov[0].key;
+	hdr->cq_data = txe->cq_entry.data;
+	pkt_entry->pkt_size = sizeof(struct efa_proto_write_notify_hdr);
+	pkt_entry->peer = txe->peer;
+	efa_proto_pke_set_ope(pkt_entry, txe);
+	pkt_entry->handle_pke = &efa_proto_pke_handle_write_notify_send_completion;
+	return 0;
+}
+
+/**
+ * @brief Sender: CHECK send completion. Continue once CHECK_RSP also arrived.
+ */
+ssize_t efa_proto_pke_handle_write_check_send_completion(struct efa_proto_pke *pkt_entry)
+{
+	struct efa_proto_ope *txe = pkt_entry->ope;
+
+	efa_proto_pke_release_tx(pkt_entry);
+
+	if (txe->state == EFA_PROTO_OPE_ERR) {
+		efa_proto_txe_release_error_if_drained(txe);
+		return 0;
+	}
+
+	txe->internal_flags |= EFA_PROTO_TXE_WRITE_CHECK_SENT;
+	if (txe->internal_flags & EFA_PROTO_TXE_WRITE_CHECK_RSP)
+		efa_proto_txe_continue_notified_write(txe);
+	return 0;
+}
+
+/**
+ * @brief Target: CHECK_RSP send completion. Release the internal rxe.
+ */
+ssize_t efa_proto_pke_handle_write_check_rsp_send_completion(struct efa_proto_pke *pkt_entry)
+{
+	struct efa_proto_ope *rxe = pkt_entry->ope;
+
+	efa_proto_pke_release_tx(pkt_entry);
+	efa_proto_rxe_release(rxe);
+	return 0;
+}
+
+/**
+ * @brief Sender: NOTIFY send completion. Report the TX completion and release.
+ */
+ssize_t efa_proto_pke_handle_write_notify_send_completion(struct efa_proto_pke *pkt_entry)
+{
+	struct efa_proto_ope *txe = pkt_entry->ope;
+
+	if (txe->fi_flags & FI_COMPLETION)
+		efa_proto_txe_report_completion(txe);
+	else if (!(txe->internal_flags & EFA_PROTO_TXE_NO_COUNTER))
+		efa_cntr_report_tx_completion(&pkt_entry->ep->base_ep.util_ep,
+					      txe->cq_entry.flags);
+
+	efa_proto_pke_release_tx(pkt_entry);
+	efa_proto_txe_release(txe);
+	return 0;
+}
+
+/**
+ * @brief Target: handle an inbound WRITE_CHECK. Run the target check and reply
+ * with a WRITE_CHECK_RSP on an internal rxe.
+ */
+void efa_proto_pke_handle_write_check_recv(struct efa_proto_pke *pkt_entry)
+{
+	struct efa_proto_write_check_hdr *hdr =
+		efa_proto_pke_get_write_check_hdr(pkt_entry);
+	struct efa_proto_ep *ep = pkt_entry->ep;
+	uint32_t send_id = hdr->send_id;
+	struct efa_proto_ope *rxe;
+	bool ok;
+	ssize_t err;
+
+	ok = efa_proto_write_notify_target_ok(ep, hdr->target_addr, hdr->length,
+					    hdr->target_key);
+
+	rxe = efa_proto_ep_alloc_rxe(ep, pkt_entry->peer, ofi_op_write);
+	if (OFI_UNLIKELY(!rxe)) {
+		EFA_WARN(FI_LOG_EP_CTRL,
+			 "No rxe to answer WRITE_CHECK; dropping it\n");
+		efa_proto_pke_release_rx(pkt_entry);
+		return;
+	}
+	rxe->internal_flags |= EFA_PROTO_OPE_INTERNAL;
+	rxe->tx_id = send_id;
+	if (!ok)
+		rxe->internal_flags |= EFA_PROTO_RXE_WRITE_CHECK_DECLINE;
+
+	EFA_INFO(FI_LOG_EP_CTRL,
+		 "notified write %s, send_id %u length %lu\n",
+		 ok ? "accepted" : "declined", send_id,
+		 (unsigned long) hdr->length);
+
+	efa_proto_pke_release_rx(pkt_entry);
+
+	err = efa_proto_ope_post_send_or_queue(rxe, EFA_PROTO_WRITE_CHECK_RSP_PKT);
+	if (OFI_UNLIKELY(err)) {
+		EFA_WARN(FI_LOG_EP_CTRL,
+			 "Posting WRITE_CHECK_RSP failed, send_id %u: %s\n",
+			 send_id, fi_strerror(-err));
+		efa_proto_rxe_release(rxe);
+	}
+}
+
+/**
+ * @brief Sender: handle an inbound WRITE_CHECK_RSP. Record accept/decline and
+ * continue once the CHECK send completion also arrived.
+ */
+void efa_proto_pke_handle_write_check_rsp_recv(struct efa_proto_pke *pkt_entry)
+{
+	struct efa_proto_write_check_rsp_hdr *hdr =
+		efa_proto_pke_get_write_check_rsp_hdr(pkt_entry);
+	struct efa_proto_ope *txe;
+
+	txe = efa_proto_ep_live_txe_from_id(pkt_entry->ep, hdr->send_id);
+	if (!txe) {
+		EFA_PROTO_GET_PKE_PEER_ADDR_STR(pkt_entry, peer_addr_str);
+		EFA_INFO(FI_LOG_CQ,
+			 "WRITE_CHECK_RSP send_id %u from peer %s names a write that is no longer live, dropping it\n",
+			 hdr->send_id, peer_addr_str);
+		efa_proto_pke_release_rx(pkt_entry);
+		return;
+	}
+
+	if (txe->state == EFA_PROTO_OPE_ERR) {
+		efa_proto_pke_release_rx(pkt_entry);
+		return;
+	}
+
+	/* Only the peer that got our CHECK may answer it, and only once */
+	if (OFI_UNLIKELY(!(txe->internal_flags & EFA_PROTO_TXE_WRITE_NOTIFY) ||
+			 (txe->internal_flags & EFA_PROTO_TXE_WRITE_CHECK_RSP) ||
+			 txe->peer != pkt_entry->peer)) {
+		EFA_WARN(FI_LOG_CQ,
+			 "Unexpected WRITE_CHECK_RSP for send_id %u, dropping it\n",
+			 hdr->send_id);
+		efa_proto_pke_release_rx(pkt_entry);
+		return;
+	}
+
+	txe->internal_flags |= EFA_PROTO_TXE_WRITE_CHECK_RSP;
+	if (hdr->status == 0)
+		txe->internal_flags |= EFA_PROTO_TXE_WRITE_CHECK_ACCEPT;
+
+	efa_proto_pke_release_rx(pkt_entry);
+
+	if (txe->internal_flags & EFA_PROTO_TXE_WRITE_CHECK_SENT)
+		efa_proto_txe_continue_notified_write(txe);
+}
+
+/**
+ * @brief Target: handle an inbound WRITE_NOTIFY. Re-run the target check and
+ * write exactly one CQ entry (or an error CQ entry on re-check failure), the
+ * same shape as the native write-with-immediate completion.
+ */
+void efa_proto_pke_handle_write_notify_recv(struct efa_proto_pke *pkt_entry)
+{
+	struct efa_proto_write_notify_hdr *hdr =
+		efa_proto_pke_get_write_notify_hdr(pkt_entry);
+	struct efa_proto_ep *ep = pkt_entry->ep;
+	struct util_cq *rx_cq = ep->base_ep.util_ep.rx_cq;
+	uint64_t flags = FI_RMA | FI_REMOTE_WRITE | FI_REMOTE_CQ_DATA;
+	uint64_t data = hdr->cq_data & (((uint64_t) 1 << (EFA_CQ_DATA_SIZE * 8)) - 1);
+	fi_addr_t src_addr;
+	int ret;
+
+	if (!efa_proto_write_notify_target_ok(ep, hdr->target_addr, hdr->length,
+					    hdr->target_key)) {
+		struct fi_cq_err_entry err_entry = {0};
+
+		EFA_WARN(FI_LOG_CQ,
+			 "WRITE_NOTIFY re-check failed, addr %lx key %lu; writing error CQ entry\n",
+			 (unsigned long) hdr->target_addr,
+			 (unsigned long) hdr->target_key);
+		err_entry.op_context = NULL;
+		err_entry.flags = flags;
+		err_entry.len = hdr->length;
+		err_entry.data = data;
+		err_entry.err = FI_EIO;
+		err_entry.prov_errno = FI_EFA_ERR_WRITE_RECV_COMP;
+		efa_proto_cq_write_error(&ep->base_ep, rx_cq, &err_entry,
+				       "write notify");
+		efa_cntr_report_error(&ep->base_ep.util_ep, flags);
+		efa_proto_pke_release_rx(pkt_entry);
+		return;
+	}
+
+	if (ep->base_ep.util_ep.caps & FI_SOURCE) {
+		src_addr = pkt_entry->peer ?
+				   efa_proto_peer_av_index(pkt_entry->peer) :
+				   FI_ADDR_NOTAVAIL;
+		ret = ofi_cq_write_src(rx_cq, NULL, flags, hdr->length, NULL,
+				       data, 0, src_addr);
+	} else {
+		ret = ofi_cq_write(rx_cq, NULL, flags, hdr->length, NULL, data, 0);
+	}
+	if (OFI_UNLIKELY(ret)) {
+		EFA_WARN(FI_LOG_CQ,
+			 "Unable to write CQ entry for WRITE_NOTIFY: %s\n",
+			 fi_strerror(-ret));
+		efa_base_ep_write_eq_error(&ep->base_ep, -ret,
+					   FI_EFA_ERR_WRITE_RECV_COMP);
+	}
+	efa_cntr_report_rx_completion(&ep->base_ep.util_ep, flags);
+
 	efa_proto_pke_release_rx(pkt_entry);
 }
 

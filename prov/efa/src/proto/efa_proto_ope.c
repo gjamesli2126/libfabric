@@ -341,6 +341,107 @@ void efa_proto_txe_continue_after_read_nack(struct efa_proto_ope *txe)
 }
 
 /**
+ * @brief Continue a notified write once the target's CHECK_RSP and the CHECK
+ * send completion have both arrived (the txe has drained).
+ *
+ * Accept: post the payload as native plain RDMA writes (FI_REMOTE_CQ_DATA is
+ * masked per WQE in efa_proto_pke_write()); -FI_EAGAIN after a partial post
+ * queues the txe with EFA_PROTO_OPE_QUEUED_WRITE to resume from submitted
+ * progress. The single NOTIFY is posted from the last segment's completion.
+ *
+ * Decline: switch the operation to the emulated write protocol chosen by the
+ * existing selector (honouring the FI_WRITE-only source MR fix), the same way
+ * a READ_NACK switches protocols, and post its REQ.
+ *
+ * @param[in,out] txe drained notified-write txe with CHECK_RSP recorded
+ */
+void efa_proto_txe_continue_notified_write(struct efa_proto_ope *txe)
+{
+	struct efa_proto_ep *ep = txe->ep;
+	struct efa_proto_proto *proto;
+	uint32_t req_pkt_type;
+	ssize_t err;
+	int use_p2p;
+
+	assert(txe->internal_flags & EFA_PROTO_TXE_WRITE_NOTIFY);
+	assert(txe->internal_flags & EFA_PROTO_TXE_WRITE_CHECK_SENT);
+	assert(txe->internal_flags & EFA_PROTO_TXE_WRITE_CHECK_RSP);
+	assert(efa_proto_ope_drained(txe));
+
+	if (txe->internal_flags & EFA_PROTO_TXE_WRITE_CHECK_ACCEPT) {
+		/* The source MR may have been closed during the CHECK round trip */
+		if (!efa_proto_mr_gen_check_ope(txe)) {
+			if (!efa_proto_txe_handle_error(txe, FI_ECANCELED,
+						      FI_EFA_ERR_PEER_ABORTED))
+				efa_proto_txe_release_error_if_drained(txe);
+			return;
+		}
+		/*
+		 * The payload is posted from progress, after the application's
+		 * flushing post: a stale FI_MORE would leave the WQEs without a
+		 * doorbell (same as efa_proto_ope_process_queued_ope()).
+		 */
+		txe->fi_flags &= ~FI_MORE;
+		if (!(txe->internal_flags & EFA_PROTO_TXE_WRITE_PREPARED))
+			efa_proto_ope_prepare_to_post_write(txe);
+		err = efa_proto_ope_post_remote_write(txe);
+		if (err == -FI_EAGAIN) {
+			txe->internal_flags |= EFA_PROTO_OPE_QUEUED_WRITE;
+			dlist_insert_tail(&txe->queued_entry,
+					  &ep->ope_queued_list);
+			efa_proto_ep_enqueue_progress_list(ep);
+		} else if (OFI_UNLIKELY(err)) {
+			EFA_WARN(FI_LOG_EP_CTRL,
+				 "notified write: posting payload failed, tx_id %u: %s\n",
+				 txe->tx_id, fi_strerror(-err));
+			if (!efa_proto_txe_handle_error(txe, -err,
+						      FI_EFA_ERR_PKT_POST))
+				efa_proto_txe_release_error_if_drained(txe);
+		}
+		return;
+	}
+
+	/* Declined: fall back to an emulated write protocol. */
+	EFA_INFO(FI_LOG_EP_CTRL,
+		 "notified write declined by target, tx_id %u; using emulated write\n",
+		 txe->tx_id);
+
+	err = efa_proto_ep_use_p2p_for_mr(ep, txe->desc[0]);
+	use_p2p = (err < 0) ? 0 : (int) err;
+
+	efa_proto_proto_select_emulated_write_protocol(ep, txe->peer, txe,
+						     use_p2p, &proto);
+	if (OFI_UNLIKELY(!proto)) {
+		EFA_WARN(FI_LOG_EP_DATA,
+			 "notified write fallback: no emulated write protocol for tx_id %u\n",
+			 txe->tx_id);
+		if (!efa_proto_txe_handle_error(txe, FI_EOPNOTSUPP,
+					      FI_EFA_ERR_OTHER))
+			efa_proto_txe_release_error_if_drained(txe);
+		return;
+	}
+
+	req_pkt_type = txe->req_pkt_type;
+	txe = efa_proto_txe_switch_protocol(txe, proto, req_pkt_type);
+	/* The new emulated txe must not re-enter the notified-write path. */
+	txe->internal_flags &= ~(EFA_PROTO_TXE_WRITE_NOTIFY |
+				 EFA_PROTO_TXE_WRITE_CHECK_SENT |
+				 EFA_PROTO_TXE_WRITE_CHECK_RSP |
+				 EFA_PROTO_TXE_WRITE_CHECK_ACCEPT |
+				 EFA_PROTO_TXE_WRITE_NOTIFY_SENT |
+				 EFA_PROTO_TXE_WRITE_PREPARED);
+
+	err = efa_proto_ope_post_send_or_queue(txe, txe->req_pkt_type);
+	if (OFI_UNLIKELY(err)) {
+		EFA_WARN(FI_LOG_EP_CTRL,
+			 "notified write fallback: posting pkt type %u failed, tx_id %u: %s\n",
+			 txe->req_pkt_type, txe->tx_id, fi_strerror(-err));
+		if (!efa_proto_txe_handle_error(txe, -err, FI_EFA_ERR_PKT_POST))
+			efa_proto_txe_release_error_if_drained(txe);
+	}
+}
+
+/**
  * @brief Release the efa specific resources in efa_proto_rxe
  *
  * @param rxe efa_proto_ope
@@ -444,6 +545,7 @@ void efa_proto_rxe_release_control_error_if_drained(struct efa_proto_ope *rxe, i
 		break;
 	case EFA_PROTO_READ_NACK_PKT:
 	case EFA_PROTO_CTS_PKT:
+	case EFA_PROTO_WRITE_CHECK_RSP_PKT:
 		break;
 	default:
 		return;
@@ -2408,6 +2510,15 @@ static ssize_t efa_proto_ope_post_nonreq_ctrl(struct efa_proto_ope *ope, int pkt
 	case EFA_PROTO_PEER_ERROR_PKT:
 		err = efa_proto_pke_init_peer_error_for_ope(pkt_entry, ope);
 		break;
+	case EFA_PROTO_WRITE_CHECK_PKT:
+		err = efa_proto_pke_init_write_check(pkt_entry, ope);
+		break;
+	case EFA_PROTO_WRITE_CHECK_RSP_PKT:
+		err = efa_proto_pke_init_write_check_rsp(pkt_entry, ope);
+		break;
+	case EFA_PROTO_WRITE_NOTIFY_PKT:
+		err = efa_proto_pke_init_write_notify(pkt_entry, ope);
+		break;
 	default:
 		EFA_WARN(FI_LOG_EP_CTRL,
 			 "Cannot post unknown non-REQ ctrl pkt type %d for ope type %d, ope id %u\n",
@@ -2449,7 +2560,7 @@ release:
  * @param[in]   pkt_type        packet type.
  * @return      On success return 0, otherwise return a negative libfabric error code.
  */
-static ssize_t efa_proto_ope_post_ctrl(struct efa_proto_ope *ope, int pkt_type)
+ssize_t efa_proto_ope_post_ctrl(struct efa_proto_ope *ope, int pkt_type)
 {
 	if (!efa_proto_pkt_type_is_req(pkt_type))
 		return efa_proto_ope_post_nonreq_ctrl(ope, pkt_type);
@@ -2623,6 +2734,11 @@ int efa_proto_ope_process_queued_ope(struct efa_proto_ope *ope)
 			break;
 		case EFA_PROTO_OPE_QUEUED_READ:
 			ret = efa_proto_ope_post_read(ope);
+			break;
+		case EFA_PROTO_OPE_QUEUED_WRITE:
+			/* Resume a notified write's payload from submitted
+			 * progress; no prepare, so no segment is re-posted. */
+			ret = efa_proto_ope_post_remote_write(ope);
 			break;
 		default:
 			break;

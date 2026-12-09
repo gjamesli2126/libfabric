@@ -29,7 +29,8 @@
 #define EFA_PROTO_EXTRA_FEATURE_REQUEST_USER_RECV_QP	BIT_ULL(7)
 #define EFA_PROTO_EXTRA_FEATURE_UNSOLICITED_WRITE_RECV	BIT_ULL(8)
 #define EFA_PROTO_EXTRA_FEATURE_PEER_ERROR		BIT_ULL(9)
-#define EFA_PROTO_NUM_EXTRA_FEATURE_OR_REQUEST		10
+#define EFA_PROTO_EXTRA_FEATURE_WRITE_NOTIFY		BIT_ULL(10)
+#define EFA_PROTO_NUM_EXTRA_FEATURE_OR_REQUEST		11
 /*
  * The length of 64-bit extra_info array used in efa_proto_ep
  * and efa_proto_peer
@@ -60,6 +61,9 @@
 #define EFA_PROTO_RECEIPT_PKT 		10
 #define EFA_PROTO_READ_NACK_PKT		11
 #define EFA_PROTO_PEER_ERROR_PKT		12
+#define EFA_PROTO_WRITE_CHECK_PKT		13
+#define EFA_PROTO_WRITE_CHECK_RSP_PKT	14
+#define EFA_PROTO_WRITE_NOTIFY_PKT		15
 
 #define EFA_PROTO_REQ_PKT_BEGIN		64
 #define EFA_PROTO_BASELINE_REQ_PKT_BEGIN	64
@@ -314,6 +318,60 @@ struct efa_proto_peer_error_hdr {
 };
 
 EFA_PROTO_ENSURE_HEADER_SIZE(efa_proto_peer_error_hdr, 24);
+
+/*
+ * @brief WRITE_CHECK packet (Packet Type ID 13)
+ *
+ * Sent by the sender to the target before any payload WQE of a notified write
+ * (a FI_REMOTE_CQ_DATA write larger than one WQE). It asks the target whether
+ * the target buffer can be made visible with a single completion after plain
+ * RDMA writes. Only sent after the handshake, so connid is always present.
+ */
+struct efa_proto_write_check_hdr {
+	EFA_PROTO_BASE_HEADER();
+	uint32_t connid;	/* sender connection ID */
+	uint32_t send_id;	/* sender txe id (efa_proto_ope_get_ope_id) */
+	uint32_t reserved;	/* pad to 8 bytes */
+	uint64_t target_addr;	/* rma_iov[0].addr */
+	uint64_t length;	/* full payload length */
+	uint64_t target_key;	/* rma_iov[0].key */
+};
+
+EFA_PROTO_ENSURE_HEADER_SIZE(efa_proto_write_check_hdr, 40);
+
+/*
+ * @brief WRITE_CHECK_RSP packet (Packet Type ID 14)
+ *
+ * The target's reply to a WRITE_CHECK. status 0 accepts (the sender uses
+ * native plain writes plus a NOTIFY), non-zero declines (the sender falls back
+ * to an emulated write protocol).
+ */
+struct efa_proto_write_check_rsp_hdr {
+	EFA_PROTO_BASE_HEADER();
+	uint32_t connid;	/* target connection ID */
+	uint32_t send_id;	/* echoed sender txe id */
+	uint32_t status;	/* 0: accept; non-zero: decline reason */
+};
+
+EFA_PROTO_ENSURE_HEADER_SIZE(efa_proto_write_check_rsp_hdr, 16);
+
+/*
+ * @brief WRITE_NOTIFY packet (Packet Type ID 15)
+ *
+ * Sent by the sender to the target after every payload segment of an accepted
+ * notified write has completed. The target writes exactly one CQ entry with
+ * the full length and the original CQ data.
+ */
+struct efa_proto_write_notify_hdr {
+	EFA_PROTO_BASE_HEADER();
+	uint32_t connid;	/* sender connection ID */
+	uint64_t target_addr;	/* rma_iov[0].addr */
+	uint64_t length;	/* full payload length */
+	uint64_t target_key;	/* rma_iov[0].key */
+	uint64_t cq_data;	/* original CQ data */
+};
+
+EFA_PROTO_ENSURE_HEADER_SIZE(efa_proto_write_notify_hdr, 40);
 
 /**
  * @brief header format of ATOMRSP packet. (Packet Type ID 8)

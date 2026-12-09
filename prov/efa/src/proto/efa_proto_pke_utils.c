@@ -685,6 +685,15 @@ uint32_t *efa_proto_pke_connid_ptr(struct efa_proto_pke *pkt_entry)
 	case EFA_PROTO_PEER_ERROR_PKT:
 		return &efa_proto_pke_get_peer_error_hdr(pkt_entry)->connid;
 
+	case EFA_PROTO_WRITE_CHECK_PKT:
+		return &efa_proto_pke_get_write_check_hdr(pkt_entry)->connid;
+
+	case EFA_PROTO_WRITE_CHECK_RSP_PKT:
+		return &efa_proto_pke_get_write_check_rsp_hdr(pkt_entry)->connid;
+
+	case EFA_PROTO_WRITE_NOTIFY_PKT:
+		return &efa_proto_pke_get_write_notify_hdr(pkt_entry)->connid;
+
 	case EFA_PROTO_HANDSHAKE_PKT:
 		return &(efa_proto_pke_get_handshake_opt_connid_hdr(pkt_entry)->connid);
 
