@@ -68,38 +68,26 @@ struct efa_proto_ep_queued_copy {
 struct efa_proto_ep {
 	struct efa_base_ep base_ep;
 
-	/*
-	 * Members are ordered by use and by size, so the ones the post and
-	 * progress paths read share the first cache lines and there are no
-	 * holes. base_ep has to stay first. The cache line numbers below count
-	 * from the start of the struct, and base_ep takes lines 0 to 8.
-	 */
-
-	/* cache line 9: tx post path */
+	/* Read by TX submission */
 	/* number of outstanding tx ops on efa device */
 	size_t efa_outstanding_tx_ops;
 	size_t efa_max_outstanding_tx_ops;
 	size_t efa_rnr_queued_pkt_cnt;
-	/* Resource management flag */
-	uint64_t rm_full;
-	size_t mtu_size;
-	/* Applicaiton's message prefix size. */
-	size_t msg_prefix_size;
-	/* buffer pool for send & recv */
+	/* buffer pool for send */
 	struct ofi_bufpool *efa_tx_pkt_pool;
-	struct ofi_bufpool *efa_rx_pkt_pool;
-
-	/* cache line 10: send/recv post path and rx packet accounting */
+	/* Work arrays for posting send packets, to avoid stack allocation */
+	struct efa_proto_pke **send_pkt_entry_vec;
+	size_t send_pkt_entry_vec_size;
+	size_t mtu_size;
 	/* fi_addr-indexed maps from this endpoint to its peers,
 	 * one for the explicit AV and one for the implicit AV. Peers are
 	 * allocated from efa_proto_peer_pool and the maps hold pointers to them. */
 	struct efa_av_array *fi_addr_to_peer_map;
-	/* Work arrays for posting send packets, to avoid stack allocation */
-	struct efa_proto_pke **send_pkt_entry_vec;
-	size_t send_pkt_entry_vec_size;
-	struct efa_proto_pke **pke_vec;
-	/* outstanding ops are tracked in base_ep.ope_list */
 
+	/* Read by RX completions and by posting internal RX packets */
+	/* buffer pool for recv */
+	struct ofi_bufpool *efa_rx_pkt_pool;
+	struct efa_proto_pke **pke_vec;
 	/*
 	 * number of posted RX packets for EFA device
 	 */
@@ -114,26 +102,20 @@ struct efa_proto_ep {
 	 * due to queued hmem copy or local read.
 	 */
 	size_t efa_rx_pkts_held;
-	size_t max_data_payload_size;
+	/* Applicaiton's message prefix size. */
+	size_t msg_prefix_size;
+	/* linked into a CQ's rx_progressed_ep_list while it is polled */
+	struct dlist_entry entry;
 
-	/* cache line 11: progress engine queues */
-	/* queued op entries */
-	struct dlist_entry ope_queued_list;
-	/* tx/rx_entries used by long CTS msg/write/read protocol which have data to be sent */
-	struct dlist_entry ope_longcts_send_list;
-	/* list of #efa_proto_peer that are in backoff due to RNR */
-	struct dlist_entry peer_backoff_list;
-	/* list of #efa_proto_peer that will retry posting handshake pkt */
-	struct dlist_entry handshake_queued_peer_list;
-	/* linked into efa_proto_cq->progress_ep_list when this EP has queued work */
-
-	/* cache line 12: progress engine state and flags */
-	struct dlist_entry progress_ep_entry
-		OFI_TSA_GUARDED_BY(efa_progress_ep_list_lock_sym);
+	/* Read by TX submission and the progress engine */
 	/* shm provider fid */
 	struct fid_ep *shm_ep;
-	struct fid_ep *peer_srx_ep; /* support sharing receive context with peer providers */
-	struct efa_av_array *fi_addr_to_peer_map_implicit;
+	/* Resource management flag */
+	uint64_t rm_full;
+	size_t max_data_payload_size;
+	/* linked into efa_proto_cq->progress_ep_list when this EP has queued work */
+	struct dlist_entry progress_ep_entry
+		OFI_TSA_GUARDED_BY(efa_progress_ep_list_lock_sym);
 	int	hmem_p2p_opt; /* what to do for hmem transfers */
 	int queued_copy_num;
 	int blocking_copy_rxe_num; /* number of RX entries that are using gdrcopy/cudaMemcpy */
@@ -145,9 +127,9 @@ struct efa_proto_ep {
 	/* use_device_rdma:
 	   Can be set via fi_setopt in API >= 1.18.
 	   User can override default and setopt using environment variable FI_EFA_USE_DEVICE_RDMA (any API version)
-	   When environment sets to true abort() if no hardware support.
-	   When setopt sets to true, return error if no hardware support.
-	   When setopt attempts to conflict with environment variable, return error.
+	   If neither are applied, the default will depend on the API version:
+	     API <  1.18 : Defaults to false.
+	     API >= 1.18 : Defaults to true when hardware allows.
 	   Defaults to true when hardware allows.
 	*/
 	bool use_device_rdma;
@@ -162,20 +144,30 @@ struct efa_proto_ep {
 	 */
 	bool peer_may_have_zcpy_rx;
 
-	/* cache lines 13 to 14: locks, peer pools, and rx pools */
+	/* Read by the progress engine when the EP has queued work */
+	/* queued op entries */
+	struct dlist_entry ope_queued_list;
+	/* tx/rx_entries used by long CTS msg/write/read protocol which have data to be sent */
+	struct dlist_entry ope_longcts_send_list;
+	/* list of #efa_proto_peer that are in backoff due to RNR */
+	struct dlist_entry peer_backoff_list;
+	/* list of #efa_proto_peer that will retry posting handshake pkt */
+	struct dlist_entry handshake_queued_peer_list;
+
+	/* Taken by TX and RX submission and by every completion. Its size
+	 * depends on the platform, so it is the last hot member. */
 	struct ofi_genlock srx_lock;
-	struct ofi_bufpool *efa_proto_peer_pool;
-	/* buffer pool for peer reorder circular buffer */
-	struct ofi_bufpool *peer_robuf_pool;
-	/* Serializes configuration-path ep-level operations. */
-	struct ofi_genlock ctrl_lock;
+	struct fid_ep *peer_srx_ep; /* support sharing receive context with peer providers */
+	/* Members above are used on the hot path. Put new hot path members
+	 * above this line and setup-only members below it. */
+
 	/* staging area for unexpected and out-of-order packets */
 	struct ofi_bufpool *rx_unexp_pkt_pool;
 	struct ofi_bufpool *rx_ooo_pkt_pool;
 	/* staging area for read copy */
-
-	/* cold: setup, teardown, and rarely taken paths */
 	struct ofi_bufpool *rx_readcopy_pkt_pool;
+	int rx_readcopy_pkt_pool_used;
+	int rx_readcopy_pkt_pool_max_used;
 	/* data structure to maintain overflow pke linked list entry */
 	struct ofi_bufpool *overflow_pke_pool;
 	/* data structure to maintain pkt rx map */
@@ -185,16 +177,17 @@ struct efa_proto_ep {
 	 * emulated fetch and compare atomic.
 	 */
 	struct ofi_bufpool *rx_atomrsp_pool;
+	struct ofi_bufpool *efa_proto_peer_pool;
+	/* buffer pool for peer reorder circular buffer */
+	struct ofi_bufpool *peer_robuf_pool;
+	struct efa_av_array *fi_addr_to_peer_map_implicit;
+	size_t *send_pkt_entry_vec_data_sizes;
 	/* list of pre-posted recv buffers */
 	struct dlist_entry rx_posted_buf_list;
 	/* track operations with posted packets to ack a remote */
 	struct dlist_entry ope_posted_ack_list;
-	struct dlist_entry entry;
-	size_t *send_pkt_entry_vec_data_sizes;
 	/* the count of opes queued before handshake is made with their peers */
 	size_t ope_queued_before_handshake_cnt;
-	int rx_readcopy_pkt_pool_used;
-	int rx_readcopy_pkt_pool_max_used;
 	/* self_ah necessary for local reads when application does not insert
 	 * its own address into the AV */
 	struct efa_ah *self_ah;
@@ -217,6 +210,8 @@ struct efa_proto_ep {
 	size_t min_multi_recv_size;
 	/* rx/tx queue size of core provider */
 	size_t efa_max_outstanding_rx_ops;
+	/* Serializes configuration-path ep-level operations. */
+	struct ofi_genlock ctrl_lock;
 	struct efa_proto_ep_queued_copy queued_copy_vec[EFA_PROTO_MAX_QUEUED_COPY];
 #if ENABLE_DEBUG
 	/* buffer pool for packet debug info */
@@ -239,46 +234,43 @@ struct efa_proto_ep {
 #endif
 };
 
-/* The line numbers hold for release builds; --enable-debug grows util_ep. */
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, efa_max_outstanding_tx_ops, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, efa_rnr_queued_pkt_cnt, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, efa_tx_pkt_pool, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, send_pkt_entry_vec, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, send_pkt_entry_vec_size, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, mtu_size, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, fi_addr_to_peer_map, 0);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, efa_rx_pkt_pool, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, pke_vec, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, efa_rx_pkts_posted, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, efa_rx_pkts_to_post, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, efa_rx_pkts_held, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, msg_prefix_size, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, entry, 1);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, shm_ep, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, rm_full, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, max_data_payload_size, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, progress_ep_entry, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, hmem_p2p_opt, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, queued_copy_num, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, blocking_copy_rxe_num, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, handle_resource_management, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, needs_progress, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, shm_permitted, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, use_device_rdma, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, cuda_api_permitted, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, sendrecv_in_order_aligned_128_bytes, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, write_in_order_aligned_128_bytes, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, homogeneous_peers, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, peer_may_have_zcpy_rx, 2);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, ope_queued_list, 3);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, ope_longcts_send_list, 3);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, peer_backoff_list, 3);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, handshake_queued_peer_list, 3);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, srx_lock, 4);
 #if !ENABLE_DEBUG
-EFA_ASSERT_FIELD_STARTS_CACHELINE(struct efa_proto_ep, efa_outstanding_tx_ops);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_outstanding_tx_ops, 9);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_max_outstanding_tx_ops, 9);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_rnr_queued_pkt_cnt, 9);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, rm_full, 9);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, mtu_size, 9);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, msg_prefix_size, 9);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_tx_pkt_pool, 9);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_rx_pkt_pool, 9);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, fi_addr_to_peer_map, 10);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, send_pkt_entry_vec, 10);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, send_pkt_entry_vec_size, 10);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, pke_vec, 10);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_rx_pkts_posted, 10);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_rx_pkts_to_post, 10);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, efa_rx_pkts_held, 10);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, max_data_payload_size, 10);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, ope_queued_list, 11);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, ope_longcts_send_list, 11);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, peer_backoff_list, 11);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, handshake_queued_peer_list, 11);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, progress_ep_entry, 12);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, shm_ep, 12);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, peer_srx_ep, 12);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, fi_addr_to_peer_map_implicit, 12);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, hmem_p2p_opt, 12);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, queued_copy_num, 12);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, blocking_copy_rxe_num, 12);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, handle_resource_management, 12);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, needs_progress, 12);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, shm_permitted, 12);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, use_device_rdma, 12);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, cuda_api_permitted, 12);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, sendrecv_in_order_aligned_128_bytes, 12);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, write_in_order_aligned_128_bytes, 12);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, homogeneous_peers, 12);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_proto_ep, peer_may_have_zcpy_rx, 12);
-EFA_ASSERT_MAX_CACHELINES(struct efa_proto_ep, 23);
+EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, peer_srx_ep, 4);
 #endif
 
 int efa_proto_ep_flush_queued_blocking_copy_to_hmem(struct efa_proto_ep *ep);

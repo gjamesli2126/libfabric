@@ -31,7 +31,6 @@
 
 #if HAVE_EFA_DATA_PATH_DIRECT
 
-#include "efa_cacheline.h"
 #include "efa_io_defs.h"
 #include "efa_io_regs_defs.h"
 
@@ -52,13 +51,28 @@
  * both send and receive operations.
  */
 struct efa_data_path_direct_wq {
-	/* Mirror of `struct efa_wq` in rdma-core/providers/efa/efa.h.
-	 *
-	 * The members are only ever filled one by one from efadv_query_qp_wqs(),
-	 * so their order here does not have to match rdma-core. They are
-	 * ordered by use, not by origin: the post and completion paths read the
-	 * first 54 bytes and the rest are touched only by counters and setup.
+	/* Mirror of `struct efa_wq` in rdma-core/providers/efa/efa.h. The
+	 * members are filled one by one from efadv_query_qp_wqs(), so their
+	 * order does not have to match rdma-core. */
+
+	/* Queue full check on every post, and completion accounting */
+	uint32_t wqe_posted;    /**< Number of work requests posted */
+	uint32_t wqe_completed; /**< Number of work requests completed */
+	uint32_t wqe_cnt;       /**< Total number of work queue entries */
+
+	/**
+	 * Generation-based stale completion detection.
+	 * gen_mask covers the upper bits of req_id above the wrid index.
+	 * shifted_gen is the current QP generation pre-shifted into position.
+	 * Both are uint16_t to match the hardware req_id field width.
 	 */
+	uint16_t gen_mask;
+	bool req_id_64_bit;	/**< WQ supports 64-bit request IDs */
+
+	uint32_t *db;                 /**< Hardware doorbell register pointer */
+	struct ofi_genlock *wqlock;   /**< Lock for thread-safe queue operations */
+
+	/* Work request ID table, used by post and completion */
 
 	/** Array of work request IDs indexed by queue position */
 	uint64_t *wrid;
@@ -71,60 +85,22 @@ struct efa_data_path_direct_wq {
 	 */
 	uint32_t *wrid_idx_pool;
 
-	struct ofi_genlock *wqlock;   /**< Lock for thread-safe queue operations */
-	uint32_t *db;                 /**< Hardware doorbell register pointer */
-
-	uint32_t wqe_size;      /**< Size of each work queue entry in bytes */
-	uint32_t max_batch;     /**< max wqe cnt that can be posted in a batch */
-	int phase;              /**< Current phase bit for queue wrapping */
-
-	uint16_t pc;            /**< Producer counter for device queue indexing */
-	uint16_t desc_mask;     /**< Mask for wrapping queue indices */
-
 	/**
 	 * Index of the next entry to use in wrid_idx_pool. This tracks the
 	 * next available slot for assigning work request IDs.
 	 */
 	uint16_t wrid_idx_pool_next;
+	uint16_t shifted_gen;   /**< QP generation, pre-shifted (see gen_mask) */
 
-	/**
-	 * Generation-based stale completion detection.
-	 * gen_mask covers the upper bits of req_id above the wrid index.
-	 * shifted_gen is the current QP generation pre-shifted into position.
-	 * Both are uint16_t to match the hardware req_id field width.
-	 */
-	uint16_t gen_mask;
-	uint16_t shifted_gen;
+	/* Ring position, used on every post */
+	uint16_t pc;            /**< Producer counter for device queue indexing */
+	uint16_t desc_mask;     /**< Mask for wrapping queue indices */
+	int phase;              /**< Current phase bit for queue wrapping */
 
-	bool req_id_64_bit;	/**< WQ supports 64-bit request IDs */
-
-	/*
-	 * 1 byte hole stays here: the next member needs 4-byte alignment, and
-	 * moving it would push a member that every post reads out of the
-	 * first cache line.
-	 */
-
-	uint32_t wqe_posted;    /**< Number of work requests posted */
-	uint32_t wqe_completed; /**< Number of work requests completed */
-	uint32_t wqe_cnt;       /**< Total number of work queue entries */
-	/* 4 bytes of trailing padding: sizeof is a multiple of 8 */
+	/* Send queue only */
+	uint32_t wqe_size;      /**< Size of each work queue entry in bytes */
+	uint32_t max_batch;     /**< max wqe cnt that can be posted in a batch */
 };
-
-/* Everything the post and completion paths read sits in the first cache line. */
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_wq, wrid, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_wq, wrid_idx_pool, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_wq, wqlock, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_wq, db, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_wq, wqe_size, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_wq, max_batch, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_wq, phase, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_wq, pc, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_wq, desc_mask, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_wq, wrid_idx_pool_next, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_wq, gen_mask, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_wq, shifted_gen, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_data_path_direct_wq, req_id_64_bit, 0);
-EFA_ASSERT_MAX_CACHELINES(struct efa_data_path_direct_wq, 2);
 
 /**
  * @struct efa_data_path_direct_cq
@@ -165,8 +141,8 @@ struct efa_data_path_direct_cq {
 struct efa_data_path_direct_rq {
 	/* Mirror of efa_rq in rdma-core/providers/efa/efa.h */
 
-	/* buf comes first so that it and the hot members of wq (the first 55
-	 * bytes) take 63 bytes together and share a cache line. */
+	/* buf comes first, so buf and the members of wq that a receive post
+	 * and a receive completion read take the first 64 bytes. */
 	uint8_t *buf;                       /**< Hardware receive queue buffer */
 	struct efa_data_path_direct_wq wq;  /**< Work queue management structure */
 };

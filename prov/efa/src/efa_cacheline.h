@@ -35,6 +35,18 @@
 		      EFA_CACHELINE_OF(offsetof(type, m)) < (n),		\
 		      #type "." #m " must fit in " #n " cache lines")
 
+/**
+ * Member m lies entirely in cache line cl, counted from member first, which
+ * starts a cache line. For members that follow a member whose size depends on
+ * the platform or the build, such as an embedded util struct.
+ */
+#define EFA_ASSERT_FIELD_IN_CACHELINE_FROM(type, first, m, cl)			\
+	static_assert(EFA_CACHELINE_OF(offsetof(type, m) -			\
+				       offsetof(type, first)) == (cl) &&	\
+		      EFA_CACHELINE_OF(EFA_FIELD_END(type, m) -			\
+				       offsetof(type, first)) == (cl),		\
+		      #type "." #m " must be in cache line " #cl " from " #first)
+
 /** Type fits in n cache lines. */
 #define EFA_ASSERT_MAX_CACHELINES(type, n)					\
 	static_assert(sizeof(type) <= (n) * EFA_CACHELINE_SIZE,			\
