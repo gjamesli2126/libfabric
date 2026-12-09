@@ -45,7 +45,17 @@ features of libfabric.
 : Verifies exchanging CM data as part of connecting endpoints.
 
 *fi_cq_data*
-: Tranfers messages with CQ data.
+: Transfers messages with CQ data, via either fi_senddata or fi_writedata
+  (`-o senddata|writedata`).  The writedata mode exchanges RMA keys, writes a
+  payload of the requested size (`-S`, supporting sizes above 4 GiB) filled
+  with a deterministic position-dependent pattern, and on the target verifies
+  that exactly one completion arrives with flags
+  FI_RMA | FI_REMOTE_WRITE | FI_REMOTE_CQ_DATA, the full payload length, the
+  expected CQ data, and the whole buffer matching the pattern, with no extra
+  (duplicate or per-segment) completions.  Writedata options: `-W` uses
+  fi_writemsg(FI_REMOTE_CQ_DATA) instead of fi_writedata; `-L` registers the
+  source MR with write access only; `-X` registers the target MR with
+  FI_MR_RELAXED_ORDERING.
 
 *fi_directed_recv*
 : Posts a mix of receives directed to the peer and from FI_ADDR_UNSPEC,
