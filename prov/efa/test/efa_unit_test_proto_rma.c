@@ -6,6 +6,7 @@
 #include "efa_proto_rma.h"
 #include "efa_proto_mr.h"
 #include "efa_proto_pke_nonreq.h"
+#include "efa_proto_pkt_type.h"
 #include "efa_proto_cq.h"
 
 static bool test_efa_proto_rma_should_write_using_rdma_helper(
@@ -354,6 +355,1152 @@ void test_efa_proto_rma_should_write_using_longread_write_only_mr(void **state)
 	assert_true(efa_proto_rma_should_write_using_longread(ep, &txe, &peer, true));
 
 	g_efa_selected_device_list[0].device_caps = caps_orig;
+}
+
+/*
+ * Notified-write selection tests. efa_proto_rma_should_write_notified() decides
+ * whether a FI_REMOTE_CQ_DATA write above the WQE cap uses the native notified
+ * write (plain RDMA writes + NOTIFY) instead of the emulated fallback.
+ */
+static bool test_should_write_notified_helper(struct efa_proto_ep *ep,
+					      struct efa_proto_peer *peer,
+					      struct efa_proto_ope *txe,
+					      bool homogeneous, bool use_p2p,
+					      size_t max_rdma_size)
+{
+	uint32_t caps_orig = g_efa_selected_device_list[0].device_caps;
+	size_t cap_orig = efa_proto_ep_domain(ep)->device->max_rdma_size;
+	bool result;
+
+	g_efa_selected_device_list[0].device_caps |= EFADV_DEVICE_ATTR_CAPS_RDMA_WRITE;
+	ep->use_device_rdma = true;
+	ep->homogeneous_peers = homogeneous;
+	ep->extra_info[0] |= EFA_PROTO_EXTRA_FEATURE_RDMA_WRITE |
+			     EFA_PROTO_EXTRA_FEATURE_WRITE_NOTIFY;
+	efa_proto_ep_domain(ep)->device->max_rdma_size = max_rdma_size;
+
+	result = efa_proto_rma_should_write_notified(ep, txe, peer, use_p2p);
+
+	efa_proto_ep_domain(ep)->device->max_rdma_size = cap_orig;
+	g_efa_selected_device_list[0].device_caps = caps_orig;
+	return result;
+}
+
+/* A negotiated peer and a writedata above the cap -> notified write. */
+void test_efa_proto_rma_should_write_notified_negotiated(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_peer peer = {0};
+	struct efa_proto_ope txe = {0};
+	struct efa_proto_ep *ep;
+
+	efa_unit_test_resource_construct(resource, FI_EP_RDM, EFA_FABRIC_NAME);
+	ep = container_of(resource->ep, struct efa_proto_ep,
+			  base_ep.util_ep.ep_fid.fid);
+
+	peer.flags = EFA_PROTO_PEER_HANDSHAKE_RECEIVED;
+	peer.extra_info[0] = EFA_PROTO_EXTRA_FEATURE_RDMA_WRITE |
+			     EFA_PROTO_EXTRA_FEATURE_WRITE_NOTIFY;
+	peer.p2p_supported = true;
+	txe.fi_flags = FI_REMOTE_CQ_DATA;
+	txe.iov_count = 1;
+	txe.rma_iov_count = 1;
+
+	/* cap-1 and cap stay on the native single-WQE / fallback path. */
+	txe.total_len = 63;
+	assert_false(test_should_write_notified_helper(ep, &peer, &txe, true, true, 64));
+	txe.total_len = 64;
+	assert_false(test_should_write_notified_helper(ep, &peer, &txe, true, true, 64));
+	/* cap+1 negotiated -> notified write. */
+	txe.total_len = 65;
+	assert_true(test_should_write_notified_helper(ep, &peer, &txe, true, true, 64));
+}
+
+/* Capability absent (peer does not advertise) or unknown (no handshake) -> fallback. */
+void test_efa_proto_rma_should_write_notified_capability(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_peer peer = {0};
+	struct efa_proto_ope txe = {0};
+	struct efa_proto_ep *ep;
+
+	efa_unit_test_resource_construct(resource, FI_EP_RDM, EFA_FABRIC_NAME);
+	ep = container_of(resource->ep, struct efa_proto_ep,
+			  base_ep.util_ep.ep_fid.fid);
+
+	txe.fi_flags = FI_REMOTE_CQ_DATA;
+	txe.iov_count = 1;
+	txe.rma_iov_count = 1;
+	txe.total_len = 65;
+	peer.p2p_supported = true;
+
+	/* Absent: handshake received but the WRITE_NOTIFY bit is not set. */
+	peer.flags = EFA_PROTO_PEER_HANDSHAKE_RECEIVED;
+	peer.extra_info[0] = EFA_PROTO_EXTRA_FEATURE_RDMA_WRITE;
+	assert_false(test_should_write_notified_helper(ep, &peer, &txe, false, true, 64));
+
+	/* Unknown: no handshake yet. */
+	peer.flags = 0;
+	peer.extra_info[0] = EFA_PROTO_EXTRA_FEATURE_RDMA_WRITE |
+			     EFA_PROTO_EXTRA_FEATURE_WRITE_NOTIFY;
+	assert_false(test_should_write_notified_helper(ep, &peer, &txe, false, true, 64));
+
+	/* homogeneous_peers without a handshake is still not enough. */
+	assert_false(test_should_write_notified_helper(ep, &peer, &txe, true, true, 64));
+}
+
+/* DC, inject, multi-iov and plain (no CQ data) writes never use notified write. */
+void test_efa_proto_rma_should_write_notified_excluded(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_peer peer = {0};
+	struct efa_proto_ope txe = {0};
+	struct efa_proto_ep *ep;
+
+	efa_unit_test_resource_construct(resource, FI_EP_RDM, EFA_FABRIC_NAME);
+	ep = container_of(resource->ep, struct efa_proto_ep,
+			  base_ep.util_ep.ep_fid.fid);
+
+	peer.flags = EFA_PROTO_PEER_HANDSHAKE_RECEIVED;
+	peer.extra_info[0] = EFA_PROTO_EXTRA_FEATURE_RDMA_WRITE |
+			     EFA_PROTO_EXTRA_FEATURE_WRITE_NOTIFY;
+	peer.p2p_supported = true;
+	txe.iov_count = 1;
+	txe.rma_iov_count = 1;
+	txe.total_len = 65;
+
+	/* plain segmented fi_write (no FI_REMOTE_CQ_DATA): control, stays native. */
+	txe.fi_flags = 0;
+	assert_false(test_should_write_notified_helper(ep, &peer, &txe, true, true, 64));
+
+	txe.fi_flags = FI_REMOTE_CQ_DATA | FI_DELIVERY_COMPLETE;
+	assert_false(test_should_write_notified_helper(ep, &peer, &txe, true, true, 64));
+
+	txe.fi_flags = FI_REMOTE_CQ_DATA | FI_INJECT;
+	assert_false(test_should_write_notified_helper(ep, &peer, &txe, true, true, 64));
+
+	txe.fi_flags = FI_REMOTE_CQ_DATA;
+	txe.iov_count = 2;
+	assert_false(test_should_write_notified_helper(ep, &peer, &txe, true, true, 64));
+	txe.iov_count = 1;
+	txe.rma_iov_count = 2;
+	assert_false(test_should_write_notified_helper(ep, &peer, &txe, true, true, 64));
+}
+
+/* Either cap input can be the limiting one; cap+1 relative to it uses notified write. */
+void test_efa_proto_rma_should_write_notified_cap_sources(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_peer peer = {0};
+	struct efa_proto_ope txe = {0};
+	struct efa_proto_ep *ep;
+	size_t seg_orig;
+
+	efa_unit_test_resource_construct(resource, FI_EP_RDM, EFA_FABRIC_NAME);
+	ep = container_of(resource->ep, struct efa_proto_ep,
+			  base_ep.util_ep.ep_fid.fid);
+
+	peer.flags = EFA_PROTO_PEER_HANDSHAKE_RECEIVED;
+	peer.extra_info[0] = EFA_PROTO_EXTRA_FEATURE_RDMA_WRITE |
+			     EFA_PROTO_EXTRA_FEATURE_WRITE_NOTIFY;
+	peer.p2p_supported = true;
+	txe.fi_flags = FI_REMOTE_CQ_DATA;
+	txe.iov_count = 1;
+	txe.rma_iov_count = 1;
+
+	seg_orig = efa_env.efa_write_segment_size;
+
+	/* device max_rdma_size is the limiter (segment size large). */
+	efa_env.efa_write_segment_size = 1024;
+	txe.total_len = 65;
+	assert_true(test_should_write_notified_helper(ep, &peer, &txe, true, true, 64));
+	txe.total_len = 64;
+	assert_false(test_should_write_notified_helper(ep, &peer, &txe, true, true, 64));
+
+	/* efa_write_segment_size is the limiter (device max large). */
+	efa_env.efa_write_segment_size = 64;
+	txe.total_len = 65;
+	assert_true(test_should_write_notified_helper(ep, &peer, &txe, true, true, 4096));
+	txe.total_len = 64;
+	assert_false(test_should_write_notified_helper(ep, &peer, &txe, true, true, 4096));
+
+	efa_env.efa_write_segment_size = seg_orig;
+}
+
+/*
+ * Target visibility gate (efa_proto_write_notify_target_ok): accept a strict
+ * host remote-write MR, decline relaxed-ordering, HMEM, and an unknown key.
+ */
+void test_efa_proto_write_notify_target_check(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_ep *ep;
+	struct fid_mr *mr = NULL;
+	struct efa_proto_mr *proto_mr;
+	char *buf;
+	uint64_t key, addr;
+	enum fi_hmem_iface iface_orig;
+	uint64_t flags_orig;
+	int ret;
+
+	efa_unit_test_resource_construct(resource, FI_EP_RDM, EFA_FABRIC_NAME);
+	ep = container_of(resource->ep, struct efa_proto_ep,
+			  base_ep.util_ep.ep_fid.fid);
+
+	buf = malloc(4096);
+	assert_non_null(buf);
+	ret = fi_mr_reg(resource->domain, buf, 4096, FI_REMOTE_WRITE, 0, 0, 0,
+			&mr, NULL);
+	assert_int_equal(ret, 0);
+	key = fi_mr_key(mr);
+	addr = (uint64_t) buf; /* ep uses FI_MR_VIRT_ADDR */
+	proto_mr = fi_mr_desc(mr);
+
+	/* strict host remote-write MR: accept */
+	assert_true(efa_proto_write_notify_target_ok(ep, addr, 4096, key));
+
+	/* unknown key: decline */
+	assert_false(efa_proto_write_notify_target_ok(ep, addr, 4096, key + 777));
+
+	/* relaxed ordering: decline */
+	flags_orig = proto_mr->flags;
+	proto_mr->flags |= FI_EFA_MR_RELAXED_ORDERING;
+	assert_false(efa_proto_write_notify_target_ok(ep, addr, 4096, key));
+	proto_mr->flags = flags_orig;
+
+	/* non-host (HMEM) memory: decline */
+	iface_orig = proto_mr->efa_mr.iface;
+	proto_mr->efa_mr.iface = FI_HMEM_CUDA;
+	assert_false(efa_proto_write_notify_target_ok(ep, addr, 4096, key));
+	proto_mr->efa_mr.iface = iface_orig;
+
+	/* still accepted after restoring */
+	assert_true(efa_proto_write_notify_target_ok(ep, addr, 4096, key));
+
+	fi_close(&mr->fid);
+	free(buf);
+}
+
+/* ======================================================================
+ * Notified write (CHECK / CHECK_RSP / NOTIFY) cmocka tests
+ * ====================================================================== */
+
+#define NW_CAP 64			/* small WQE cap for these tests */
+#define NW_LEN (3 * NW_CAP + 1)		/* 193 -> 4 segments (64,64,64,1) */
+
+struct nw_env {
+	size_t seg_orig;
+	uint32_t caps_orig;
+	size_t rdma_orig;
+};
+
+/* Set up a peer that has negotiated the notified write, a small WQE cap, and
+ * RDMA write + p2p. Saves the globals it changes into *sav. */
+/* Mocks and their call counters, defined below; forward-declared for nw_setup. */
+static int g_nw_wr_calls;
+static int g_nw_wr_fail_call;
+static int g_nw_send_calls;
+static int g_nw_send_fail_call;
+static int nw_mock_post_write(struct efa_qp *qp, const struct ibv_sge *sge_list,
+			      size_t sge_count, const struct ibv_data_buf *idl,
+			      bool use_inline, uint32_t rkey, uint64_t raddr,
+			      uintptr_t wr_id, uint64_t data, uint64_t flags,
+			      struct efa_ah *ah, uint32_t qpn, uint32_t qkey,
+			      const struct efa_comp_action_wr *sig);
+static int nw_mock_post_send(struct efa_qp *qp, const struct ibv_sge *sge_list,
+			     const struct ibv_data_buf *idl, size_t iov_count,
+			     bool use_inline, uintptr_t wr_id, uint64_t data,
+			     uint64_t flags, struct efa_ah *ah, uint32_t qpn,
+			     uint32_t qkey);
+
+static struct efa_proto_peer *nw_setup(struct efa_resource *resource,
+				       struct efa_proto_ep **ep_out,
+				       struct nw_env *sav)
+{
+	struct efa_ep_addr raw_addr;
+	size_t raw_addr_len = sizeof(raw_addr);
+	fi_addr_t addr;
+	struct efa_proto_ep *ep;
+	struct efa_proto_peer *peer;
+	int ret;
+
+	efa_unit_test_resource_construct_rdm_shm_disabled(resource);
+	ep = container_of(resource->ep, struct efa_proto_ep,
+			  base_ep.util_ep.ep_fid);
+
+	ret = fi_getname(&resource->ep->fid, &raw_addr, &raw_addr_len);
+	assert_int_equal(ret, 0);
+	raw_addr.qpn = 1;
+	raw_addr.qkey = 0x1234;
+	ret = fi_av_insert(resource->av, &raw_addr, 1, &addr, 0, NULL);
+	assert_int_equal(ret, 1);
+
+	peer = efa_proto_ep_get_peer_explicit(ep, addr);
+	peer->flags |= EFA_PROTO_PEER_HANDSHAKE_RECEIVED;
+	peer->extra_info[0] |= EFA_PROTO_EXTRA_FEATURE_RDMA_WRITE |
+			       EFA_PROTO_EXTRA_FEATURE_RDMA_READ |
+			       EFA_PROTO_EXTRA_FEATURE_WRITE_NOTIFY |
+			       EFA_PROTO_EXTRA_FEATURE_UNSOLICITED_WRITE_RECV;
+	peer->p2p_supported = true;
+	peer->is_local = false;
+
+	ep->use_device_rdma = true;
+	ep->extra_info[0] |= EFA_PROTO_EXTRA_FEATURE_RDMA_WRITE |
+			     EFA_PROTO_EXTRA_FEATURE_WRITE_NOTIFY;
+
+	sav->caps_orig = g_efa_selected_device_list[0].device_caps;
+	sav->rdma_orig = efa_proto_ep_domain(ep)->device->max_rdma_size;
+	sav->seg_orig = efa_env.efa_write_segment_size;
+	g_efa_selected_device_list[0].device_caps |=
+		EFADV_DEVICE_ATTR_CAPS_RDMA_WRITE | EFADV_DEVICE_ATTR_CAPS_RDMA_READ;
+	efa_proto_ep_domain(ep)->device->max_rdma_size = 1 << 30;
+	efa_env.efa_write_segment_size = NW_CAP;
+
+	g_nw_wr_calls = 0;
+	g_nw_wr_fail_call = 0;
+	g_nw_send_calls = 0;
+	g_nw_send_fail_call = 0;
+	g_efa_unit_test_mocks.efa_qp_post_send = &nw_mock_post_send;
+	g_efa_unit_test_mocks.efa_qp_post_write = &nw_mock_post_write;
+
+	*ep_out = ep;
+	return peer;
+}
+
+static void nw_restore(struct efa_proto_ep *ep, struct nw_env *sav)
+{
+	efa_env.efa_write_segment_size = sav->seg_orig;
+	g_efa_selected_device_list[0].device_caps = sav->caps_orig;
+	efa_proto_ep_domain(ep)->device->max_rdma_size = sav->rdma_orig;
+}
+
+/* post_write mock: assert the payload carries no immediate data, capture the
+ * wr_id, and optionally fail one segment with -ENOMEM (-> -FI_EAGAIN). */
+static int g_nw_wr_calls;
+static int g_nw_wr_fail_call;		/* 1-based call to fail, 0 = never */
+
+static int nw_mock_post_write(struct efa_qp *qp, const struct ibv_sge *sge_list,
+			      size_t sge_count, const struct ibv_data_buf *idl,
+			      bool use_inline, uint32_t rkey, uint64_t raddr,
+			      uintptr_t wr_id, uint64_t data, uint64_t flags,
+			      struct efa_ah *ah, uint32_t qpn, uint32_t qkey,
+			      const struct efa_comp_action_wr *sig)
+{
+	g_nw_wr_calls++;
+	assert_false(flags & FI_REMOTE_CQ_DATA);
+	assert_int_equal(data, 0);
+	if (g_nw_wr_fail_call && g_nw_wr_calls == g_nw_wr_fail_call)
+		return ENOMEM;
+	if (g_ibv_submitted_wr_id_cnt < g_ibv_submitted_wr_id_capacity)
+		g_ibv_submitted_wr_id_vec[g_ibv_submitted_wr_id_cnt++] =
+			(void *) wr_id;
+	return 0;
+}
+
+/* post_send mock for control packets (CHECK / CHECK_RSP / NOTIFY): capture the
+ * wr_id only on success, and optionally fail one call with -ENOMEM so a failed
+ * post is not counted as submitted. */
+static int g_nw_send_calls;
+static int g_nw_send_fail_call;		/* 1-based call to fail, 0 = never */
+
+static int nw_mock_post_send(struct efa_qp *qp, const struct ibv_sge *sge_list,
+			     const struct ibv_data_buf *idl, size_t iov_count,
+			     bool use_inline, uintptr_t wr_id, uint64_t data,
+			     uint64_t flags, struct efa_ah *ah, uint32_t qpn,
+			     uint32_t qkey)
+{
+	g_nw_send_calls++;
+	if (g_nw_send_fail_call && g_nw_send_calls == g_nw_send_fail_call)
+		return ENOMEM;
+	if (g_ibv_submitted_wr_id_cnt < g_ibv_submitted_wr_id_capacity)
+		g_ibv_submitted_wr_id_vec[g_ibv_submitted_wr_id_cnt++] =
+			(void *) wr_id;
+	return 0;
+}
+
+/* Build and register a host buffer with the given access; returns the desc. */
+static void *nw_reg(struct efa_resource *resource, void *buf, size_t len,
+		    uint64_t access, struct fid_mr **mr_out)
+{
+	int ret = fi_mr_reg(resource->domain, buf, len, access, 0, 0, 0, mr_out,
+			    NULL);
+	assert_int_equal(ret, 0);
+	return fi_mr_desc(*mr_out);
+}
+
+/*
+ * These tests inject received control packets borrowed from the RX pool and
+ * drive completions by hand, which leaves the ep's rx-pkt counters in a state
+ * the progress engine's invariant rejects. Reset them to a consistent
+ * "all posted, nothing pending" state before any fi_cq_read (which runs
+ * progress). Test-only bookkeeping, not a provider path.
+ */
+static void nw_rx_accounting_reset(struct efa_proto_ep *ep)
+{
+	ep->efa_rx_pkts_to_post = 0;
+	ep->efa_rx_pkts_held = 0;
+	ep->efa_rx_pkts_posted = efa_base_ep_get_rx_pool_size(&ep->base_ep);
+}
+
+/* Complete one captured write-context pke (bypassing the CQ poll). */
+static void nw_complete_write(struct efa_proto_ep *ep, uint64_t wr_id)
+{
+	struct efa_proto_pke *pke = efa_proto_cq_get_pke_from_wr_id_solicited(wr_id);
+	efa_proto_ep_record_tx_op_completed(ep, pke);
+	efa_proto_pke_handle_rma_completion(pke);
+}
+
+/*
+ * Sender happy path: one CHECK and no WQE; after CHECK send completion +
+ * CHECK_RSP(accept) (in the given order) exactly 4 write WQEs with no
+ * immediate data; out-of-order completions post one NOTIFY only after the
+ * last; the NOTIFY send completion writes one TX CQE and releases the txe.
+ */
+static void nw_happy(struct efa_resource *resource, bool use_writemsg, bool rsp_first)
+{
+	struct efa_proto_ep *ep;
+	struct efa_proto_peer *peer;
+	struct nw_env sav;
+	struct fid_mr *src_mr;
+	char *src_buf;
+	void *desc;
+	struct efa_proto_ope *txe;
+	struct efa_proto_pke *check_pke, *rsp_pke, *notify_pke;
+	struct efa_proto_write_check_rsp_hdr *rsp_hdr;
+	uint64_t check_wr, write_wr[4];
+	struct fi_cq_tagged_entry cqe;
+	fi_addr_t addr;
+	int i, ret;
+
+	if (!efa_device_support_rdma_write()) {
+		skip();
+		return;
+	}
+
+	peer = nw_setup(resource, &ep, &sav);
+	addr = efa_proto_peer_av_index(peer);
+	g_nw_wr_calls = 0;
+	g_nw_wr_fail_call = 0;
+	g_efa_unit_test_mocks.efa_qp_post_write = &nw_mock_post_write;
+
+	/* FI_WRITE-only source: LongRead is ineligible, so native is chosen. */
+	src_buf = malloc(NW_LEN);
+	assert_non_null(src_buf);
+	desc = nw_reg(resource, src_buf, NW_LEN, FI_WRITE, &src_mr);
+
+	/* fi_writedata/writemsg posts exactly one CHECK and no payload WQE. */
+	if (!use_writemsg) {
+		ret = fi_writedata(resource->ep, src_buf, NW_LEN, desc,
+				   0x1234, addr, 0x8000, 0x55, (void *) 0xc0);
+	} else {
+		struct iovec iov = { .iov_base = src_buf, .iov_len = NW_LEN };
+		struct fi_rma_iov rma = { .addr = 0x8000, .len = NW_LEN, .key = 0x55 };
+		struct fi_msg_rma msg = {0};
+		efa_unit_test_construct_msg_rma(&msg, &iov, &desc, 1, addr, &rma, 1,
+						(void *) 0xc0, 0x1234);
+		ret = fi_writemsg(resource->ep, &msg, FI_REMOTE_CQ_DATA | FI_COMPLETION);
+	}
+	assert_int_equal(ret, 0);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 1);
+	assert_int_equal(g_nw_wr_calls, 0);
+	check_wr = (uint64_t) g_ibv_submitted_wr_id_vec[0];
+	check_pke = efa_proto_cq_get_pke_from_wr_id_solicited(check_wr);
+	assert_int_equal(efa_proto_pke_get_base_hdr(check_pke)->type,
+			 EFA_PROTO_WRITE_CHECK_PKT);
+	txe = efa_unit_test_get_first_ope(ep, EFA_PROTO_TXE);
+	assert_non_null(txe);
+	assert_true(txe->internal_flags & EFA_PROTO_TXE_WRITE_NOTIFY);
+
+	/* Build the accept CHECK_RSP targeting our txe. */
+	rsp_pke = efa_proto_pke_alloc(ep, ep->efa_rx_pkt_pool,
+				      EFA_PROTO_PKE_FROM_EFA_RX_POOL);
+	assert_non_null(rsp_pke);
+	ep->efa_rx_pkts_posted = efa_base_ep_get_rx_pool_size(&ep->base_ep);
+	rsp_pke->peer = peer;
+	rsp_hdr = efa_proto_pke_get_write_check_rsp_hdr(rsp_pke);
+	rsp_hdr->type = EFA_PROTO_WRITE_CHECK_RSP_PKT;
+	rsp_hdr->version = EFA_PROTO_PROTOCOL_VERSION;
+	rsp_hdr->flags = EFA_PROTO_PKT_CONNID_HDR;
+	rsp_hdr->connid = 0x1234;
+	rsp_hdr->send_id = txe->tx_id;
+	rsp_hdr->status = 0;
+	rsp_pke->pkt_size = sizeof(*rsp_hdr);
+
+	/* Deliver the two events in the requested order; neither alone posts. */
+	if (rsp_first) {
+		efa_proto_pke_handle_write_check_rsp_recv(rsp_pke);
+		assert_int_equal(g_nw_wr_calls, 0);
+		efa_proto_pke_handle_send_completion(check_pke);
+	} else {
+		efa_proto_pke_handle_send_completion(check_pke);
+		assert_int_equal(g_nw_wr_calls, 0);
+		efa_proto_pke_handle_write_check_rsp_recv(rsp_pke);
+	}
+
+	/* Exactly 4 payload WQEs, none with immediate data (asserted in mock). */
+	assert_int_equal(g_nw_wr_calls, 4);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 5);
+	for (i = 0; i < 4; i++)
+		write_wr[i] = (uint64_t) g_ibv_submitted_wr_id_vec[1 + i];
+
+	/* The last segment's completion posts the single NOTIFY (a send). */
+
+	/* Complete segments out of order; NOTIFY only after the last. */
+	nw_complete_write(ep, write_wr[1]);
+	nw_complete_write(ep, write_wr[3]);
+	nw_complete_write(ep, write_wr[0]);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 5); /* no NOTIFY yet */
+	nw_complete_write(ep, write_wr[2]);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 6); /* NOTIFY posted once */
+	notify_pke = efa_proto_cq_get_pke_from_wr_id_solicited(
+		(uint64_t) g_ibv_submitted_wr_id_vec[5]);
+	assert_int_equal(efa_proto_pke_get_base_hdr(notify_pke)->type,
+			 EFA_PROTO_WRITE_NOTIFY_PKT);
+
+	/* NOTIFY send completion -> one TX CQE, txe released. */
+	assert_int_equal(efa_unit_test_get_ope_list_length(ep, EFA_PROTO_TXE), 1);
+	efa_proto_pke_handle_send_completion(notify_pke);
+	assert_int_equal(efa_unit_test_get_ope_list_length(ep, EFA_PROTO_TXE), 0);
+
+	nw_rx_accounting_reset(ep);
+	ret = fi_cq_read(resource->cq, &cqe, 1);
+	assert_int_equal(ret, 1);
+	assert_true(cqe.flags & FI_RMA);
+	assert_true(cqe.flags & FI_WRITE);
+	assert_int_equal(cqe.len, NW_LEN);
+	assert_ptr_equal(cqe.op_context, (void *) 0xc0);
+
+	fi_close(&src_mr->fid);
+	free(src_buf);
+	nw_restore(ep, &sav);
+}
+
+void test_efa_proto_rma_notified_writedata_happy_rsp_first(void **state)
+{
+	nw_happy(*state, false /* writedata */, true /* rsp first */);
+}
+
+void test_efa_proto_rma_notified_writemsg_happy_sent_first(void **state)
+{
+	nw_happy(*state, true /* writemsg */, false /* check-sent first */);
+}
+
+/* Build an inbound rx packet of the given type, borrowed from the rx pool. */
+static struct efa_proto_pke *nw_make_rx(struct efa_proto_ep *ep,
+					struct efa_proto_peer *peer)
+{
+	struct efa_proto_pke *pke = efa_proto_pke_alloc(ep, ep->efa_rx_pkt_pool,
+						      EFA_PROTO_PKE_FROM_EFA_RX_POOL);
+	assert_non_null(pke);
+	ep->efa_rx_pkts_posted = efa_base_ep_get_rx_pool_size(&ep->base_ep);
+	pke->peer = peer;
+	return pke;
+}
+
+/* Fill an accept/decline CHECK_RSP for send_id. */
+static void nw_fill_rsp(struct efa_proto_pke *pke, uint32_t send_id, uint32_t status)
+{
+	struct efa_proto_write_check_rsp_hdr *h =
+		efa_proto_pke_get_write_check_rsp_hdr(pke);
+	h->type = EFA_PROTO_WRITE_CHECK_RSP_PKT;
+	h->version = EFA_PROTO_PROTOCOL_VERSION;
+	h->flags = EFA_PROTO_PKT_CONNID_HDR;
+	h->connid = 0x1234;
+	h->send_id = send_id;
+	h->status = status;
+	pke->pkt_size = sizeof(*h);
+}
+
+/* Drive fi_writedata up to "CHECK posted, txe waiting". Returns the txe and the
+ * CHECK pke; the source buffer uses the given access. */
+static struct efa_proto_ope *nw_begin(struct efa_resource *resource,
+				      struct efa_proto_ep **ep_out,
+				      struct efa_proto_peer **peer_out,
+				      struct nw_env *sav,
+				      struct fid_mr **src_mr, char **src_buf,
+				      uint64_t src_access,
+				      struct efa_proto_pke **check_out)
+{
+	struct efa_proto_ep *ep;
+	struct efa_proto_peer *peer;
+	fi_addr_t addr;
+	void *desc;
+	int ret;
+
+	peer = nw_setup(resource, &ep, sav);
+	addr = efa_proto_peer_av_index(peer);
+	g_nw_wr_calls = 0;
+	g_nw_wr_fail_call = 0;
+	g_efa_unit_test_mocks.efa_qp_post_write = &nw_mock_post_write;
+
+	*src_buf = malloc(NW_LEN);
+	assert_non_null(*src_buf);
+	desc = nw_reg(resource, *src_buf, NW_LEN, src_access, src_mr);
+
+	ret = fi_writedata(resource->ep, *src_buf, NW_LEN, desc, 0x1234, addr,
+			   0x8000, 0x55, (void *) 0xc0);
+	assert_int_equal(ret, 0);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 1);
+	assert_int_equal(g_nw_wr_calls, 0);
+	*ep_out = ep;
+	*peer_out = peer;
+	*check_out = efa_proto_cq_get_pke_from_wr_id_solicited(
+		(uint64_t) g_ibv_submitted_wr_id_vec[0]);
+	return efa_unit_test_get_first_ope(ep, EFA_PROTO_TXE);
+}
+
+#define LR_CAP (32 * 1024)
+#define LR_LEN (3 * LR_CAP + 1)	/* 98305 bytes, 4 segments */
+
+/*
+ * Above the cap, a source MR that grants remote read makes LongRead eligible,
+ * so LongRead is chosen first: no CHECK, no WRITE_NOTIFY flag, one LongRead
+ * RTW request.
+ */
+void test_efa_proto_rma_notified_prefers_longread(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_ep *ep;
+	struct efa_proto_peer *peer;
+	struct efa_proto_pke *pke, *eor_pke;
+	struct efa_proto_eor_hdr *eor_hdr;
+	struct fi_cq_tagged_entry cqe;
+	struct efa_proto_ope *txe;
+	struct nw_env sav;
+	struct fid_mr *mr;
+	fi_addr_t addr;
+	char *buf;
+	void *desc;
+	int ret;
+
+	if (!efa_device_support_rdma_write() || !efa_device_support_rdma_read()) {
+		skip();
+		return;
+	}
+	peer = nw_setup(resource, &ep, &sav);
+	addr = efa_proto_peer_av_index(peer);
+	g_nw_wr_calls = 0;
+	g_nw_wr_fail_call = 0;
+	g_efa_unit_test_mocks.efa_qp_post_write = &nw_mock_post_write;
+	/* Larger than eager and the LongRead minimum, still above the cap. */
+	efa_env.efa_write_segment_size = LR_CAP;
+
+	buf = malloc(LR_LEN);
+	assert_non_null(buf);
+	desc = nw_reg(resource, buf, LR_LEN, FI_SEND | FI_WRITE | FI_REMOTE_READ, &mr);
+
+	ret = fi_writedata(resource->ep, buf, LR_LEN, desc, 0x1234, addr, 0x8000,
+			   0x55, (void *) 0xc0);
+	assert_int_equal(ret, 0);
+	assert_int_equal(g_nw_wr_calls, 0);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 1);
+	pke = efa_proto_cq_get_pke_from_wr_id_solicited(
+		(uint64_t) g_ibv_submitted_wr_id_vec[0]);
+	assert_int_equal(efa_proto_pke_get_base_hdr(pke)->type,
+			 EFA_PROTO_LONGREAD_RTW_PKT);
+	txe = efa_unit_test_get_first_ope(ep, EFA_PROTO_TXE);
+	assert_non_null(txe);
+	assert_false(txe->internal_flags & EFA_PROTO_TXE_WRITE_NOTIFY);
+
+	/* RTW send completion, then EOR: one TX CQE and the txe is released. */
+	efa_proto_pke_handle_send_completion(pke);
+	assert_int_equal(efa_unit_test_get_ope_list_length(ep, EFA_PROTO_TXE), 1);
+	eor_pke = nw_make_rx(ep, peer);
+	efa_proto_pke_set_ope(eor_pke, txe);
+	eor_hdr = (struct efa_proto_eor_hdr *) eor_pke->wiredata;
+	eor_hdr->type = EFA_PROTO_EOR_PKT;
+	eor_hdr->send_id = txe->tx_id;
+	efa_proto_proto_handle_eor_recv(eor_pke);
+	assert_int_equal(efa_unit_test_get_ope_list_length(ep, EFA_PROTO_TXE), 0);
+
+	nw_rx_accounting_reset(ep);
+	ret = fi_cq_read(resource->cq, &cqe, 1);
+	assert_int_equal(ret, 1);
+	assert_true(cqe.flags & FI_WRITE);
+	assert_int_equal(cqe.len, LR_LEN);
+	assert_ptr_equal(cqe.op_context, (void *) 0xc0);
+
+	fi_close(&mr->fid);
+	free(buf);
+	nw_restore(ep, &sav);
+}
+
+/* Immediate CHECK -FI_EAGAIN: fi_writedata returns -FI_EAGAIN, leaks no txe. */
+void test_efa_proto_rma_notified_check_eagain_no_leak(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_ep *ep;
+	struct efa_proto_peer *peer;
+	struct nw_env sav;
+	fi_addr_t addr;
+	char *buf;
+	struct fid_mr *mr;
+	void *desc;
+	int ret;
+
+	if (!efa_device_support_rdma_write()) { skip(); return; }
+	peer = nw_setup(resource, &ep, &sav);
+	addr = efa_proto_peer_av_index(peer);
+	g_nw_wr_calls = 0;
+	g_nw_wr_fail_call = 0;
+	g_efa_unit_test_mocks.efa_qp_post_write = &nw_mock_post_write;
+
+	buf = malloc(NW_LEN);
+	desc = nw_reg(resource, buf, NW_LEN, FI_WRITE, &mr);
+
+	g_nw_send_fail_call = 1;
+	ret = fi_writedata(resource->ep, buf, NW_LEN, desc, 0x1234, addr, 0x8000,
+			   0x55, (void *) 0xc0);
+	assert_int_equal(ret, -FI_EAGAIN);
+	assert_int_equal(g_nw_wr_calls, 0);
+	assert_int_equal(efa_unit_test_get_ope_list_length(ep, EFA_PROTO_TXE), 0);
+
+	fi_close(&mr->fid);
+	free(buf);
+	nw_restore(ep, &sav);
+}
+
+/* Accept, then -FI_EAGAIN after a partial post: txe queued, resumes from
+ * submitted progress with no duplicate WQE, one NOTIFY at the end. */
+void test_efa_proto_rma_notified_partial_post_resume(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_ep *ep;
+	struct efa_proto_peer *peer;
+	struct nw_env sav;
+	struct fid_mr *mr;
+	char *buf;
+	struct efa_proto_ope *txe;
+	struct efa_proto_pke *check_pke, *rsp_pke;
+	uint64_t seg_wr[4];
+	int ret, i;
+
+	if (!efa_device_support_rdma_write()) { skip(); return; }
+	txe = nw_begin(resource, &ep, &peer, &sav, &mr, &buf, FI_WRITE, &check_pke);
+
+	/* Accept; fail the 2nd payload WQE so the post partially completes. */
+	g_nw_wr_fail_call = 2;
+	rsp_pke = nw_make_rx(ep, peer);
+	nw_fill_rsp(rsp_pke, txe->tx_id, 0);
+	efa_proto_pke_handle_write_check_rsp_recv(rsp_pke);
+	efa_proto_pke_handle_send_completion(check_pke);
+
+	/* Segment 1 posted, segment 2 hit -FI_EAGAIN: txe queued, 1 WQE saved. */
+	assert_int_equal(g_nw_wr_calls, 2);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 2);
+	assert_true(txe->internal_flags & EFA_PROTO_OPE_QUEUED_WRITE);
+	assert_int_equal(txe->bytes_write_submitted, NW_CAP);
+	seg_wr[0] = (uint64_t) g_ibv_submitted_wr_id_vec[1];
+
+	/* Completing segment 1 posts no NOTIFY. */
+	nw_complete_write(ep, seg_wr[0]);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 2);
+
+	/* Resume from progress: segments 2..4 posted, none duplicated. */
+	g_nw_wr_fail_call = 0;
+	ret = efa_proto_ope_process_queued_ope(txe);
+	assert_int_equal(ret, 0);
+	assert_int_equal(g_nw_wr_calls, 5); /* calls 1,(2 failed),3,4,5 */
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 5); /* 1 + 3 new = 4 WQEs */
+	assert_int_equal(txe->bytes_write_submitted, NW_LEN);
+	for (i = 1; i < 4; i++)
+		seg_wr[i] = (uint64_t) g_ibv_submitted_wr_id_vec[1 + i];
+
+	/* One NOTIFY only after the last segment. */
+	nw_complete_write(ep, seg_wr[1]);
+	nw_complete_write(ep, seg_wr[2]);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 5);
+	nw_complete_write(ep, seg_wr[3]);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 6);
+
+	efa_proto_pke_handle_send_completion(
+		efa_proto_cq_get_pke_from_wr_id_solicited(
+			(uint64_t) g_ibv_submitted_wr_id_vec[5]));
+	assert_int_equal(efa_unit_test_get_ope_list_length(ep, EFA_PROTO_TXE), 0);
+
+	fi_close(&mr->fid);
+	free(buf);
+	nw_restore(ep, &sav);
+}
+
+/* NOTIFY hits -FI_EAGAIN: it is queued and posted exactly once by progress. */
+void test_efa_proto_rma_notified_notify_eagain_once(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_ep *ep;
+	struct efa_proto_peer *peer;
+	struct nw_env sav;
+	struct fid_mr *mr;
+	char *buf;
+	struct efa_proto_ope *txe;
+	struct efa_proto_pke *check_pke, *rsp_pke;
+	uint64_t seg_wr[4];
+	int ret, i;
+
+	if (!efa_device_support_rdma_write()) { skip(); return; }
+	txe = nw_begin(resource, &ep, &peer, &sav, &mr, &buf, FI_WRITE, &check_pke);
+
+	rsp_pke = nw_make_rx(ep, peer);
+	nw_fill_rsp(rsp_pke, txe->tx_id, 0);
+	efa_proto_pke_handle_write_check_rsp_recv(rsp_pke);
+	efa_proto_pke_handle_send_completion(check_pke);
+	assert_int_equal(g_nw_wr_calls, 4);
+	for (i = 0; i < 4; i++)
+		seg_wr[i] = (uint64_t) g_ibv_submitted_wr_id_vec[1 + i];
+
+	/* The NOTIFY post fails first, then succeeds on progress -> posted once. */
+	g_nw_send_fail_call = 2;
+	nw_complete_write(ep, seg_wr[0]);
+	nw_complete_write(ep, seg_wr[1]);
+	nw_complete_write(ep, seg_wr[2]);
+	nw_complete_write(ep, seg_wr[3]);
+	assert_true(txe->internal_flags & EFA_PROTO_TXE_WRITE_NOTIFY_SENT);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 5); /* NOTIFY not posted yet */
+	assert_true(txe->internal_flags & EFA_PROTO_OPE_QUEUED_CTRL);
+
+	ret = efa_proto_ope_process_queued_ope(txe);
+	assert_int_equal(ret, 0);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 6); /* posted exactly once */
+
+	efa_proto_pke_handle_send_completion(
+		efa_proto_cq_get_pke_from_wr_id_solicited(
+			(uint64_t) g_ibv_submitted_wr_id_vec[5]));
+	assert_int_equal(efa_unit_test_get_ope_list_length(ep, EFA_PROTO_TXE), 0);
+
+	fi_close(&mr->fid);
+	free(buf);
+	nw_restore(ep, &sav);
+}
+
+/* A terminal segment error writes one error TX CQE and sends no NOTIFY. */
+void test_efa_proto_rma_notified_segment_error_no_notify(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_ep *ep;
+	struct efa_proto_peer *peer;
+	struct nw_env sav;
+	struct fid_mr *mr;
+	char *buf;
+	struct efa_proto_ope *txe;
+	struct efa_proto_pke *check_pke, *rsp_pke;
+	struct fi_cq_err_entry err_entry;
+	uint64_t seg_wr[4];
+	int ret, i;
+
+	if (!efa_device_support_rdma_write()) { skip(); return; }
+	txe = nw_begin(resource, &ep, &peer, &sav, &mr, &buf, FI_WRITE, &check_pke);
+
+	rsp_pke = nw_make_rx(ep, peer);
+	nw_fill_rsp(rsp_pke, txe->tx_id, 0);
+	efa_proto_pke_handle_write_check_rsp_recv(rsp_pke);
+	efa_proto_pke_handle_send_completion(check_pke);
+	assert_int_equal(g_nw_wr_calls, 4);
+	for (i = 0; i < 4; i++)
+		seg_wr[i] = (uint64_t) g_ibv_submitted_wr_id_vec[1 + i];
+
+	/*
+	 * Segment 1 completes; segment 2 fails terminally, which puts the QP in
+	 * error state so the remaining WRs flush with error too. None of these
+	 * reaches the full length, so no NOTIFY is ever posted; the txe is
+	 * released once the last WR drains.
+	 */
+	nw_complete_write(ep, seg_wr[0]);
+	efa_proto_pke_handle_tx_error(
+		efa_proto_cq_get_pke_from_wr_id_solicited(seg_wr[1]),
+		EFA_IO_COMP_STATUS_LOCAL_ERROR_QP_INTERNAL_ERROR);
+	efa_proto_pke_handle_tx_error(
+		efa_proto_cq_get_pke_from_wr_id_solicited(seg_wr[2]),
+		EFA_IO_COMP_STATUS_LOCAL_ERROR_QP_INTERNAL_ERROR);
+	efa_proto_pke_handle_tx_error(
+		efa_proto_cq_get_pke_from_wr_id_solicited(seg_wr[3]),
+		EFA_IO_COMP_STATUS_LOCAL_ERROR_QP_INTERNAL_ERROR);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 5); /* no NOTIFY send */
+	assert_int_equal(efa_unit_test_get_ope_list_length(ep, EFA_PROTO_TXE), 0);
+
+	/* Exactly one error TX CQE. */
+	memset(&err_entry, 0, sizeof(err_entry));
+	ret = fi_cq_readerr(resource->cq, &err_entry, 0);
+	assert_int_equal(ret, 1);
+	assert_true(err_entry.flags & FI_RMA);
+	assert_int_equal(fi_cq_readerr(resource->cq, &err_entry, 0), -FI_EAGAIN);
+
+	fi_close(&mr->fid);
+	free(buf);
+	nw_restore(ep, &sav);
+}
+
+/* Decline -> the op continues on an emulated protocol and posts its REQ, with
+ * no payload WQE. A FI_WRITE-only source MR selects LongCTS write. */
+void test_efa_proto_rma_notified_decline_fallback(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_ep *ep;
+	struct efa_proto_peer *peer;
+	struct nw_env sav;
+	struct fid_mr *mr;
+	char *buf;
+	struct efa_proto_ope *txe;
+	struct efa_proto_pke *check_pke, *rsp_pke, *req_pke;
+	int req_type;
+
+	if (!efa_device_support_rdma_write()) { skip(); return; }
+	txe = nw_begin(resource, &ep, &peer, &sav, &mr, &buf, FI_WRITE, &check_pke);
+
+	/* Decline; continuation switches to an emulated write and posts a REQ. */
+	rsp_pke = nw_make_rx(ep, peer);
+	nw_fill_rsp(rsp_pke, txe->tx_id, FI_EOPNOTSUPP);
+	efa_proto_pke_handle_write_check_rsp_recv(rsp_pke);
+	efa_proto_pke_handle_send_completion(check_pke);
+
+	/* No payload WQE; a REQ send was posted; the new txe uses a protocol. */
+	assert_int_equal(g_nw_wr_calls, 0);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 2);
+	req_pke = efa_proto_cq_get_pke_from_wr_id_solicited(
+		(uint64_t) g_ibv_submitted_wr_id_vec[1]);
+	req_type = efa_proto_pke_get_base_hdr(req_pke)->type;
+	/* An emulated write REQ (RTW); a FI_WRITE-only source selects a
+	 * send-based one, not a read based one. */
+	assert_true(efa_proto_pkt_type_contains_rma_iov(req_type));
+	assert_int_not_equal(req_type, EFA_PROTO_LONGREAD_RTW_PKT);
+	txe = efa_unit_test_get_first_ope(ep, EFA_PROTO_TXE);
+	assert_non_null(txe->proto);
+	assert_false(txe->internal_flags & EFA_PROTO_TXE_WRITE_NOTIFY);
+
+	/* Tear down the emulated txe via a terminal REQ send error. */
+	efa_proto_pke_handle_tx_error(req_pke,
+				    EFA_IO_COMP_STATUS_LOCAL_ERROR_QP_INTERNAL_ERROR);
+	assert_int_equal(efa_unit_test_get_ope_list_length(ep, EFA_PROTO_TXE), 0);
+	nw_rx_accounting_reset(ep);
+	{
+		struct fi_cq_err_entry e = {0};
+		(void) fi_cq_readerr(resource->cq, &e, 0);
+	}
+
+	fi_close(&mr->fid);
+	free(buf);
+	nw_restore(ep, &sav);
+}
+
+/* An unexpected (wrong peer), duplicate, or stale CHECK_RSP is dropped. */
+void test_efa_proto_rma_notified_rsp_dropped(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_ep *ep;
+	struct efa_proto_peer *peer, *peer2;
+	struct nw_env sav;
+	struct fid_mr *mr;
+	char *buf;
+	struct efa_proto_ope *txe;
+	struct efa_proto_pke *check_pke, *rsp_pke;
+	struct efa_ep_addr raw_addr;
+	size_t raw_addr_len = sizeof(raw_addr);
+	fi_addr_t addr2;
+	uint32_t saved_tx_id;
+	uint64_t seg_wr[4];
+	int i;
+
+	if (!efa_device_support_rdma_write()) { skip(); return; }
+	txe = nw_begin(resource, &ep, &peer, &sav, &mr, &buf, FI_WRITE, &check_pke);
+	saved_tx_id = txe->tx_id;
+
+	/* A second peer that never got our CHECK. */
+	assert_int_equal(fi_getname(&resource->ep->fid, &raw_addr, &raw_addr_len), 0);
+	raw_addr.qpn = 2;
+	raw_addr.qkey = 0x2345;
+	assert_int_equal(fi_av_insert(resource->av, &raw_addr, 1, &addr2, 0, NULL), 1);
+	peer2 = efa_proto_ep_get_peer_explicit(ep, addr2);
+
+	/* Wrong peer: dropped, no continuation. */
+	rsp_pke = nw_make_rx(ep, peer2);
+	nw_fill_rsp(rsp_pke, saved_tx_id, 0);
+	efa_proto_pke_handle_write_check_rsp_recv(rsp_pke);
+	assert_false(txe->internal_flags & EFA_PROTO_TXE_WRITE_CHECK_RSP);
+
+	/* Correct accept. */
+	rsp_pke = nw_make_rx(ep, peer);
+	nw_fill_rsp(rsp_pke, saved_tx_id, 0);
+	efa_proto_pke_handle_write_check_rsp_recv(rsp_pke);
+	assert_true(txe->internal_flags & EFA_PROTO_TXE_WRITE_CHECK_RSP);
+	assert_int_equal(g_nw_wr_calls, 0); /* CHECK send completion not yet */
+
+	/* Duplicate: dropped (already answered). */
+	rsp_pke = nw_make_rx(ep, peer);
+	nw_fill_rsp(rsp_pke, saved_tx_id, 0);
+	efa_proto_pke_handle_write_check_rsp_recv(rsp_pke);
+	assert_int_equal(g_nw_wr_calls, 0);
+
+	/* Continue and complete the op cleanly. */
+	efa_proto_pke_handle_send_completion(check_pke);
+	assert_int_equal(g_nw_wr_calls, 4);
+	for (i = 0; i < 4; i++)
+		seg_wr[i] = (uint64_t) g_ibv_submitted_wr_id_vec[1 + i];
+	for (i = 0; i < 4; i++)
+		nw_complete_write(ep, seg_wr[i]);
+	efa_proto_pke_handle_send_completion(
+		efa_proto_cq_get_pke_from_wr_id_solicited(
+			(uint64_t) g_ibv_submitted_wr_id_vec[5]));
+	assert_int_equal(efa_unit_test_get_ope_list_length(ep, EFA_PROTO_TXE), 0);
+
+	/* Stale: the txe is gone, a late CHECK_RSP with its id is dropped. */
+	rsp_pke = nw_make_rx(ep, peer);
+	nw_fill_rsp(rsp_pke, saved_tx_id, 0);
+	efa_proto_pke_handle_write_check_rsp_recv(rsp_pke); /* no crash */
+
+	nw_rx_accounting_reset(ep);
+	fi_close(&mr->fid);
+	free(buf);
+	nw_restore(ep, &sav);
+}
+
+/* Target: WRITE_CHECK accept (strict host MR) and decline (relaxed MR); the
+ * internal rxe is released after the CHECK_RSP send completion. */
+void test_efa_proto_write_check_recv_accept_decline(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_ep *ep;
+	struct efa_proto_peer *peer;
+	struct nw_env sav;
+	struct fid_mr *mr;
+	char *buf;
+	struct efa_proto_mr *proto_mr;
+	struct efa_proto_pke *check_pke, *rsp_pke;
+	struct efa_proto_write_check_hdr *chk;
+	struct efa_proto_write_check_rsp_hdr *rsp;
+	uint64_t key, addr;
+	uint64_t flags_orig;
+
+	peer = nw_setup(resource, &ep, &sav);
+
+	buf = malloc(4096);
+	nw_reg(resource, buf, 4096, FI_REMOTE_WRITE, &mr);
+	key = fi_mr_key(mr);
+	addr = (uint64_t) buf;
+	proto_mr = fi_mr_desc(mr);
+
+	/* Accept: strict host MR -> status 0. */
+	check_pke = nw_make_rx(ep, peer);
+	chk = efa_proto_pke_get_write_check_hdr(check_pke);
+	chk->type = EFA_PROTO_WRITE_CHECK_PKT;
+	chk->version = EFA_PROTO_PROTOCOL_VERSION;
+	chk->flags = EFA_PROTO_PKT_CONNID_HDR;
+	chk->connid = 0x1234;
+	chk->send_id = 0x80000000;
+	chk->reserved = 0;
+	chk->target_addr = addr;
+	chk->length = 4096;
+	chk->target_key = key;
+	check_pke->pkt_size = sizeof(*chk);
+	efa_proto_pke_handle_write_check_recv(check_pke);
+	assert_int_equal(g_ibv_submitted_wr_id_cnt, 1);
+	rsp_pke = efa_proto_cq_get_pke_from_wr_id_solicited(
+		(uint64_t) g_ibv_submitted_wr_id_vec[0]);
+	rsp = efa_proto_pke_get_write_check_rsp_hdr(rsp_pke);
+	assert_int_equal(efa_proto_pke_get_base_hdr(rsp_pke)->type,
+			 EFA_PROTO_WRITE_CHECK_RSP_PKT);
+	assert_int_equal(rsp->send_id, 0x80000000);
+	assert_int_equal(rsp->status, 0);
+	assert_int_equal(efa_unit_test_get_ope_list_length(ep, EFA_PROTO_RXE), 1);
+	efa_proto_pke_handle_send_completion(rsp_pke);
+	assert_int_equal(efa_unit_test_get_ope_list_length(ep, EFA_PROTO_RXE), 0);
+
+	/* Decline: relaxed-ordering MR -> non-zero status. */
+	flags_orig = proto_mr->flags;
+	proto_mr->flags |= FI_EFA_MR_RELAXED_ORDERING;
+	check_pke = nw_make_rx(ep, peer);
+	chk = efa_proto_pke_get_write_check_hdr(check_pke);
+	chk->type = EFA_PROTO_WRITE_CHECK_PKT;
+	chk->version = EFA_PROTO_PROTOCOL_VERSION;
+	chk->flags = EFA_PROTO_PKT_CONNID_HDR;
+	chk->connid = 0x1234;
+	chk->send_id = 0x80000001;
+	chk->reserved = 0;
+	chk->target_addr = addr;
+	chk->length = 4096;
+	chk->target_key = key;
+	check_pke->pkt_size = sizeof(*chk);
+	efa_proto_pke_handle_write_check_recv(check_pke);
+	rsp_pke = efa_proto_cq_get_pke_from_wr_id_solicited(
+		(uint64_t) g_ibv_submitted_wr_id_vec[1]);
+	rsp = efa_proto_pke_get_write_check_rsp_hdr(rsp_pke);
+	assert_int_not_equal(rsp->status, 0);
+	efa_proto_pke_handle_send_completion(rsp_pke);
+	assert_int_equal(efa_unit_test_get_ope_list_length(ep, EFA_PROTO_RXE), 0);
+	proto_mr->flags = flags_orig;
+
+	fi_close(&mr->fid);
+	free(buf);
+	nw_restore(ep, &sav);
+}
+
+/* Target: WRITE_NOTIFY for a registered MR writes exactly one rx CQE; an
+ * unknown key writes one error CQE. */
+void test_efa_proto_write_notify_recv_cqe(void **state)
+{
+	struct efa_resource *resource = *state;
+	struct efa_proto_ep *ep;
+	struct efa_proto_peer *peer;
+	struct nw_env sav;
+	struct fid_mr *mr;
+	char *buf;
+	struct efa_proto_pke *pke;
+	struct efa_proto_write_notify_hdr *n;
+	struct fi_cq_tagged_entry cqe;
+	struct fi_cq_err_entry err_entry;
+	uint64_t key, addr;
+	int ret;
+
+	peer = nw_setup(resource, &ep, &sav);
+
+	buf = malloc(4096);
+	nw_reg(resource, buf, 4096, FI_REMOTE_WRITE, &mr);
+	key = fi_mr_key(mr);
+	addr = (uint64_t) buf;
+
+	/* Good key -> one success CQE, full length, masked cq data, NULL ctx. */
+	pke = nw_make_rx(ep, peer);
+	n = efa_proto_pke_get_write_notify_hdr(pke);
+	n->type = EFA_PROTO_WRITE_NOTIFY_PKT;
+	n->version = EFA_PROTO_PROTOCOL_VERSION;
+	n->flags = EFA_PROTO_PKT_CONNID_HDR;
+	n->connid = 0x1234;
+	n->target_addr = addr;
+	n->length = 4096;
+	n->target_key = key;
+	n->cq_data = 0x1122334455667788ULL;
+	pke->pkt_size = sizeof(*n);
+	efa_proto_pke_handle_write_notify_recv(pke);
+
+	nw_rx_accounting_reset(ep);
+	ret = fi_cq_read(resource->cq, &cqe, 1);
+	assert_int_equal(ret, 1);
+	assert_int_equal(cqe.flags,
+			 FI_RMA | FI_REMOTE_WRITE | FI_REMOTE_CQ_DATA);
+	assert_int_equal(cqe.len, 4096);
+	assert_int_equal(cqe.data, 0x55667788ULL); /* masked to 4 bytes */
+	assert_null(cqe.op_context);
+
+	/* Unknown key -> one error CQE. */
+	pke = nw_make_rx(ep, peer);
+	n = efa_proto_pke_get_write_notify_hdr(pke);
+	n->type = EFA_PROTO_WRITE_NOTIFY_PKT;
+	n->version = EFA_PROTO_PROTOCOL_VERSION;
+	n->flags = EFA_PROTO_PKT_CONNID_HDR;
+	n->connid = 0x1234;
+	n->target_addr = addr;
+	n->length = 4096;
+	n->target_key = key + 777;
+	n->cq_data = 0;
+	pke->pkt_size = sizeof(*n);
+	efa_proto_pke_handle_write_notify_recv(pke);
+
+	memset(&err_entry, 0, sizeof(err_entry));
+	ret = fi_cq_readerr(resource->cq, &err_entry, 0);
+	assert_int_equal(ret, 1);
+	assert_true(err_entry.flags & FI_REMOTE_WRITE);
+
+	fi_close(&mr->fid);
+	free(buf);
+	nw_restore(ep, &sav);
 }
 
 /* A device write queued before handshake resumes, not re-posts, after a partial post. */

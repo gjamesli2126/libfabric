@@ -123,6 +123,35 @@ bool efa_proto_rma_should_write_using_rdma(struct efa_proto_ep *ep, struct efa_p
 	       efa_both_support_p2p(ep, peer, use_p2p);
 }
 
+/**
+ * @brief Whether a writedata should use the native "notified write".
+ *
+ * Above the WQE cap a single-iov FI_REMOTE_CQ_DATA write is carried by native
+ * plain RDMA writes plus one NOTIFY control packet (so the target still sees
+ * exactly one full-length completion) instead of the slower emulated write.
+ * Allowed only when the device supports RDMA write + p2p, the peer positively
+ * advertises the feature, and the op is neither delivery-complete nor inject
+ * (DC stays on the emulated DC protocols; inject is tiny).
+ */
+static inline
+bool efa_proto_rma_should_write_notified(struct efa_proto_ep *ep,
+				       struct efa_proto_ope *txe,
+				       struct efa_proto_peer *peer, bool use_p2p)
+{
+	if (!(txe->fi_flags & FI_REMOTE_CQ_DATA))
+		return false;
+	if (txe->fi_flags & (FI_DELIVERY_COMPLETE | FI_INJECT))
+		return false;
+	if (txe->iov_count > 1 || txe->rma_iov_count > 1)
+		return false;
+	if (txe->total_len <= efa_proto_rma_write_wqe_cap(ep))
+		return false;
+
+	return efa_both_support_rdma_write(ep, peer) &&
+	       efa_both_support_p2p(ep, peer, use_p2p) &&
+	       efa_both_support_write_notify(ep, peer);
+}
+
 bool efa_proto_rma_should_write_using_longread(struct efa_proto_ep *ep,
 					     struct efa_proto_ope *txe,
 					     struct efa_proto_peer *peer,

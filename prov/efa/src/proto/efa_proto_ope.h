@@ -349,6 +349,8 @@ void efa_proto_txe_release(struct efa_proto_ope *txe);
 
 void efa_proto_txe_continue_after_read_nack(struct efa_proto_ope *txe);
 
+void efa_proto_txe_continue_notified_write(struct efa_proto_ope *txe);
+
 void efa_proto_rxe_release(struct efa_proto_ope *rxe);
 
 void efa_proto_rxe_release_control_error_if_drained(struct efa_proto_ope *rxe, int pkt_type);
@@ -368,6 +370,32 @@ void efa_proto_rxe_release_internal(struct efa_proto_ope *rxe);
  * already went out. This flag tells a repost that preparation already happened.
  */
 #define EFA_PROTO_TXE_WRITE_PREPARED		BIT_ULL(0)
+
+/**
+ * @brief This txe is a "notified write": a FI_REMOTE_CQ_DATA write larger than
+ * one WQE that the peer agreed to carry with native plain RDMA writes plus a
+ * NOTIFY control packet. txe->proto stays NULL. The CHECK/CHECK_RSP handshake
+ * and the NOTIFY are tracked with the WRITE_CHECK_* / WRITE_NOTIFY_SENT flags.
+ */
+#define EFA_PROTO_TXE_WRITE_NOTIFY		BIT_ULL(1)
+
+/** @brief the notified write's CHECK packet send completion has arrived */
+#define EFA_PROTO_TXE_WRITE_CHECK_SENT		BIT_ULL(2)
+
+/** @brief the notified write's CHECK_RSP has arrived from the target */
+#define EFA_PROTO_TXE_WRITE_CHECK_RSP		BIT_ULL(4)
+
+/** @brief the CHECK_RSP accepted (status 0); clear means the target declined */
+#define EFA_PROTO_TXE_WRITE_CHECK_ACCEPT	BIT_ULL(5)
+
+/** @brief the notified write's single NOTIFY packet has been posted */
+#define EFA_PROTO_TXE_WRITE_NOTIFY_SENT		BIT_ULL(7)
+
+/**
+ * @brief target-side internal rxe for a WRITE_CHECK declined the request.
+ * Carried on the rxe so a requeued CHECK_RSP resends the same status.
+ */
+#define EFA_PROTO_RXE_WRITE_CHECK_DECLINE	BIT_ULL(23)
 
 /**
  * @brief indicate an ope's receive has been cancel
@@ -451,6 +479,16 @@ void efa_proto_rxe_release_internal(struct efa_proto_ope *rxe);
  * progressing the queued opes.
  */
 #define EFA_PROTO_OPE_QUEUED_BEFORE_HANDSHAKE	BIT_ULL(14)
+
+/**
+ * @brief flag to indicate a notified-write txe has payload segments left to
+ * post, queued because efa_proto_ope_post_remote_write() returned -FI_EAGAIN.
+ *
+ * When this flag is on, the txe is on ope_queued_list. The progress engine
+ * reposts with efa_proto_ope_post_remote_write(), which resumes from
+ * bytes_write_submitted (no duplicate segment).
+ */
+#define EFA_PROTO_OPE_QUEUED_WRITE		BIT_ULL(8)
 
 /**
  * @brief flag to indicate that the ope was created
@@ -543,7 +581,7 @@ void efa_proto_rxe_release_internal(struct efa_proto_ope *rxe);
  */
 void efa_proto_txe_release_read_msg_slot(struct efa_proto_ope *txe);
 
-#define EFA_PROTO_OPE_QUEUED_FLAGS (EFA_PROTO_OPE_QUEUED_RNR | EFA_PROTO_OPE_QUEUED_CTRL | EFA_PROTO_OPE_QUEUED_READ | EFA_PROTO_OPE_QUEUED_BEFORE_HANDSHAKE)
+#define EFA_PROTO_OPE_QUEUED_FLAGS (EFA_PROTO_OPE_QUEUED_RNR | EFA_PROTO_OPE_QUEUED_CTRL | EFA_PROTO_OPE_QUEUED_READ | EFA_PROTO_OPE_QUEUED_BEFORE_HANDSHAKE | EFA_PROTO_OPE_QUEUED_WRITE)
 
 bool efa_proto_ope_is_internal_atomic_response(const struct efa_proto_ope *ope, int pkt_type);
 
@@ -692,6 +730,8 @@ int efa_proto_rxe_post_local_read_or_queue(struct efa_proto_ope *rxe,
 					  size_t rx_data_offset,
 					  struct efa_proto_pke *pkt_entry,
 					  char *pkt_data, size_t data_size);
+
+ssize_t efa_proto_ope_post_ctrl(struct efa_proto_ope *ope, int pkt_type);
 
 ssize_t efa_proto_ope_post_send_or_queue(struct efa_proto_ope *ope, int pkt_type);
 

@@ -1364,6 +1364,13 @@ void efa_proto_ep_set_extra_info(struct efa_proto_ep *ep)
 	 */
 	ep->extra_info[0] |= EFA_PROTO_EXTRA_FEATURE_PEER_ERROR;
 
+	/* WRITE_NOTIFY feature introduced in libfabric 2.9. Advertise
+	 * unconditionally; the CHECK/CHECK_RSP/NOTIFY packets are control
+	 * messages and a sender only uses the feature when the device also
+	 * supports RDMA write and p2p (checked per-transfer).
+	 */
+	ep->extra_info[0] |= EFA_PROTO_EXTRA_FEATURE_WRITE_NOTIFY;
+
 	/*
 	 * For backwards compatibility with older peers that may have zero-copy
 	 * receive enabled: evaluate whether an old peer with the same

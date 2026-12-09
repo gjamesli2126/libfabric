@@ -646,6 +646,27 @@ bool efa_both_support_rdma_write(struct efa_proto_ep *ep, struct efa_proto_peer 
 }
 
 /**
+ * @brief determine if both sides support the notified-write feature.
+ *
+ * The local ep advertises EFA_PROTO_EXTRA_FEATURE_WRITE_NOTIFY unconditionally,
+ * so local support is always present. For a remote peer the advertisement is
+ * required: unlike other interop checks, ep->homogeneous_peers does NOT imply
+ * support here, because a positive per-peer advertisement is the only proof the
+ * target understands the CHECK/NOTIFY control packets.
+ *
+ * @param[in] ep	Endpoint for communication with peer
+ * @param[in] peer	An EFA peer
+ * @return boolean	both self and peer support the notified write
+ */
+static inline
+bool efa_both_support_write_notify(struct efa_proto_ep *ep, struct efa_proto_peer *peer)
+{
+	if (peer->is_self)
+		return true;
+	return efa_proto_peer_support_write_notify(peer);
+}
+
+/**
  * @brief determine if the peer expects zero-copy data transfer
  *
  * This is used for backwards compatibility with older peers that have

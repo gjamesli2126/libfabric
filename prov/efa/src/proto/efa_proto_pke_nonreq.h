@@ -345,6 +345,42 @@ ssize_t efa_proto_pke_handle_peer_error_send_completion(struct efa_proto_pke *pk
 
 void efa_proto_pke_handle_peer_error_recv(struct efa_proto_pke *pkt_entry);
 
+/* Notified-write control packets: WRITE_CHECK / WRITE_CHECK_RSP / WRITE_NOTIFY */
+
+static inline
+struct efa_proto_write_check_hdr *efa_proto_pke_get_write_check_hdr(struct efa_proto_pke *pke)
+{
+	return (struct efa_proto_write_check_hdr *)pke->wiredata;
+}
+
+static inline
+struct efa_proto_write_check_rsp_hdr *efa_proto_pke_get_write_check_rsp_hdr(struct efa_proto_pke *pke)
+{
+	return (struct efa_proto_write_check_rsp_hdr *)pke->wiredata;
+}
+
+static inline
+struct efa_proto_write_notify_hdr *efa_proto_pke_get_write_notify_hdr(struct efa_proto_pke *pke)
+{
+	return (struct efa_proto_write_notify_hdr *)pke->wiredata;
+}
+
+int efa_proto_pke_init_write_check(struct efa_proto_pke *pkt_entry, struct efa_proto_ope *txe);
+int efa_proto_pke_init_write_check_rsp(struct efa_proto_pke *pkt_entry, struct efa_proto_ope *rxe);
+int efa_proto_pke_init_write_notify(struct efa_proto_pke *pkt_entry, struct efa_proto_ope *txe);
+
+ssize_t efa_proto_pke_handle_write_check_send_completion(struct efa_proto_pke *pkt_entry);
+ssize_t efa_proto_pke_handle_write_check_rsp_send_completion(struct efa_proto_pke *pkt_entry);
+ssize_t efa_proto_pke_handle_write_notify_send_completion(struct efa_proto_pke *pkt_entry);
+
+void efa_proto_pke_handle_write_check_recv(struct efa_proto_pke *pkt_entry);
+void efa_proto_pke_handle_write_check_rsp_recv(struct efa_proto_pke *pkt_entry);
+void efa_proto_pke_handle_write_notify_recv(struct efa_proto_pke *pkt_entry);
+
+/* Exposed for unit testing: the notified-write target visibility check. */
+bool efa_proto_write_notify_target_ok(struct efa_proto_ep *ep, uint64_t addr,
+				    uint64_t len, uint64_t key);
+
 /* ATOMRSP packet related functions */
 static inline struct efa_proto_atomrsp_hdr *efa_proto_pke_get_atomrsp_hdr(struct efa_proto_pke *pke)
 {

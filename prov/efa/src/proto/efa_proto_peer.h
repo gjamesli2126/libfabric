@@ -235,6 +235,24 @@ bool efa_proto_peer_support_peer_error(struct efa_proto_peer *peer)
 }
 
 /**
+ * @brief whether the peer advertises EFA_PROTO_EXTRA_FEATURE_WRITE_NOTIFY
+ *
+ * Negotiated via the handshake. A sender uses native plain writes plus a
+ * NOTIFY control packet for a large writedata only when the target peer
+ * positively advertises this bit; a peer without it (or before its handshake)
+ * keeps the sender on the emulated write fallback. FI_OPT_EFA_HOMOGENEOUS_PEERS
+ * alone is not enough: the advertisement is still required.
+ *
+ * @param[in] peer	a peer from whom we have received a HANDSHAKE
+ */
+static inline
+bool efa_proto_peer_support_write_notify(struct efa_proto_peer *peer)
+{
+	return (peer->flags & EFA_PROTO_PEER_HANDSHAKE_RECEIVED) &&
+	       (peer->extra_info[0] & EFA_PROTO_EXTRA_FEATURE_WRITE_NOTIFY);
+}
+
+/**
  * @brief determines whether a peer needs the endpoint to include
  * raw address int the req packet header.
  *

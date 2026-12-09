@@ -12,6 +12,7 @@
 #include "efa_proto_rma.h"
 #include "efa_proto_mr.h"
 #include "efa_proto_proto.h"
+#include "protocols/efa_proto_proto_longread_write.h"
 #include "efa_proto_pke_cmd.h"
 #include "efa_cntr.h"
 #include "efa_proto_tracepoint.h"
@@ -87,6 +88,8 @@ static void efa_proto_rma_txe_init(struct efa_proto_ep *ep,
 	txe->fi_flags = efa_proto_msg_get_tx_flags(ep, fi_flags);
 	txe->proto = NULL;
 	txe->req_pkt_type = 0;
+	/* choosing the protocol can set EFA_PROTO_TXE_WRITE_NOTIFY */
+	txe->internal_flags = 0;
 	txe->rma_iov_count = msg_rma->rma_iov_count;
 	memcpy(txe->rma_iov, msg_rma->rma_iov,
 	       sizeof(struct fi_rma_iov) * msg_rma->rma_iov_count);
@@ -104,6 +107,9 @@ static void efa_proto_rma_txe_fill(struct efa_proto_ope *txe,
 				 uint32_t op, uint64_t fi_flags,
 				 uint32_t internal_flags)
 {
+	/* Keep the notified write decision made before construction */
+	internal_flags |= txe->internal_flags & EFA_PROTO_TXE_WRITE_NOTIFY;
+
 	efa_proto_txe_construct_common(txe, ep, peer, msg, op, fi_flags,
 				     internal_flags);
 	/* efa_proto_txe_construct_common() clears the remote iov count */
@@ -569,6 +575,23 @@ ssize_t efa_proto_rma_post_write_proto(struct efa_proto_ep *ep,
 	return FI_SUCCESS;
 }
 
+/*
+ * True when the LongRead write protocol would accept this write: the size is
+ * within its bounds and the read requirements hold.
+ */
+static bool efa_proto_rma_can_write_using_longread(struct efa_proto_ep *ep,
+						   struct efa_proto_ope *txe,
+						   bool use_p2p)
+{
+	enum fi_hmem_iface iface = txe->desc[0] ?
+		((struct efa_mr *) txe->desc[0])->iface : FI_HMEM_SYSTEM;
+
+	return efa_proto_proto_msg_size_in_bounds(&efa_proto_proto_longread_write,
+						  iface, txe->total_len) &&
+	       efa_proto_rma_should_write_using_longread(ep, txe, txe->peer,
+							 use_p2p);
+}
+
 /**
  * @brief Choose an RMA write's protocol: an emulated write sets txe->proto, a
  * device write leaves it NULL. Call only when efa_proto_rma_needs_handshake()
@@ -589,6 +612,20 @@ ssize_t efa_proto_rma_choose_write_protocol(struct efa_proto_ep *ep,
 
 	if (efa_proto_rma_should_write_using_rdma(ep, txe, txe->peer, use_p2p))
 		return 0;
+
+	/*
+	 * Above the WQE cap, prefer LongRead when it is eligible: it needs no
+	 * CHECK round trip and runs at native speed. Otherwise a negotiated
+	 * writedata uses the native notified write (plain RDMA writes + one
+	 * NOTIFY). txe->proto stays NULL; the EFA_PROTO_TXE_WRITE_NOTIFY flag
+	 * drives efa_proto_rma_post_write(). LongCTS is the last resort.
+	 */
+	if (!efa_proto_rma_can_write_using_longread(ep, txe, use_p2p) &&
+	    efa_proto_rma_should_write_notified(ep, txe, txe->peer, use_p2p)) {
+		/* efa_proto_rma_txe_fill() keeps this flag */
+		txe->internal_flags |= EFA_PROTO_TXE_WRITE_NOTIFY;
+		return 0;
+	}
 
 	/* Use a registered write protocol if one applies. */
 	efa_proto_proto_select_emulated_write_protocol(ep, txe->peer, txe,
@@ -612,6 +649,16 @@ ssize_t efa_proto_rma_post_write(struct efa_proto_ep *ep, struct efa_proto_ope *
 {
 	if (txe->proto)
 		return efa_proto_rma_post_write_proto(ep, txe, txe->proto);
+
+	/*
+	 * A notified write posts its CHECK first and no payload WQE yet; the
+	 * payload is posted from efa_proto_txe_continue_notified_write() once the
+	 * target accepts. Return -FI_EAGAIN instead of queueing the CHECK: both
+	 * callers handle it, and a queued-before-handshake repost runs while the
+	 * txe is still on ope_queued_list.
+	 */
+	if (txe->internal_flags & EFA_PROTO_TXE_WRITE_NOTIFY)
+		return efa_proto_ope_post_ctrl(txe, EFA_PROTO_WRITE_CHECK_PKT);
 
 	/*
 	 * Prepare the write only the first time. A device write that was
