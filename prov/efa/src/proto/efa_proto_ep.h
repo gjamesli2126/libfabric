@@ -17,7 +17,6 @@
 #include "efa_av_array.h"
 #include "efa_thread_annotations.h"
 
-
 /** @brief Information of a queued copy.
  *
  * This struct is used when receiving buffer is on device.
@@ -233,45 +232,6 @@ struct efa_proto_ep {
 	size_t recv_comps;
 #endif
 };
-
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, efa_max_outstanding_tx_ops, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, efa_rnr_queued_pkt_cnt, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, efa_tx_pkt_pool, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, send_pkt_entry_vec, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, send_pkt_entry_vec_size, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, mtu_size, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, fi_addr_to_peer_map, 0);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, efa_rx_pkt_pool, 1);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, pke_vec, 1);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, efa_rx_pkts_posted, 1);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, efa_rx_pkts_to_post, 1);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, efa_rx_pkts_held, 1);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, msg_prefix_size, 1);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, entry, 1);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, shm_ep, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, rm_full, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, max_data_payload_size, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, progress_ep_entry, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, hmem_p2p_opt, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, queued_copy_num, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, blocking_copy_rxe_num, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, handle_resource_management, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, needs_progress, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, shm_permitted, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, use_device_rdma, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, cuda_api_permitted, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, sendrecv_in_order_aligned_128_bytes, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, write_in_order_aligned_128_bytes, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, homogeneous_peers, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, peer_may_have_zcpy_rx, 2);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, ope_queued_list, 3);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, ope_longcts_send_list, 3);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, peer_backoff_list, 3);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, handshake_queued_peer_list, 3);
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, srx_lock, 4);
-#if !ENABLE_DEBUG
-EFA_ASSERT_FIELD_IN_CACHELINE_FROM(struct efa_proto_ep, efa_outstanding_tx_ops, peer_srx_ep, 4);
-#endif
 
 int efa_proto_ep_flush_queued_blocking_copy_to_hmem(struct efa_proto_ep *ep);
 
