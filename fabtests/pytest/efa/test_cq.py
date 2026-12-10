@@ -22,3 +22,14 @@ def test_cq_data(cmdline_args, operation_type, fabric):
         pytest.skip("FI_RMA is not supported. Skip writedata test on efa-direct.")
     test = ClientServerTest(cmdline_args, f"fi_cq_data -e rdm -o " + operation_type, fabric=fabric)
     test.run()
+
+
+# 2 GiB writedata is above the 1 GiB single-WQE cap on p5en; the target must
+# still get one completion with the full length.
+@pytest.mark.functional
+@pytest.mark.fabric(params=["efa"])
+def test_cq_data_writedata_2gib(cmdline_args, fabric):
+    from common import ClientServerTest
+    test = ClientServerTest(cmdline_args, "fi_cq_data -e rdm -o writedata",
+                            message_size=2147483648, fabric=fabric)
+    test.run()
