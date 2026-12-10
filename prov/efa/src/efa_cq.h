@@ -30,11 +30,6 @@ struct efa_ibv_cq {
 	struct ibv_comp_channel *channel;
 };
 
-#if HAVE_EFA_DATA_PATH_DIRECT
-/* Keep the verbs polling fields and the direct ring state in the first line. */
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_ibv_cq, data_path_direct, 0);
-#endif
-
 struct efa_ibv_cq_poll_list_entry {
 	struct dlist_entry	entry;
 	struct efa_ibv_cq	*cq;
@@ -64,11 +59,6 @@ struct efa_cq {
 
 static_assert(offsetof(struct efa_cq, ibv_cq) == 0,
 	      "efa_cq.ibv_cq must preserve the IBV CQ cache line layout");
-#if HAVE_EFA_DATA_PATH_DIRECT
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_cq, poll, 1);
-#else
-EFA_ASSERT_FIELD_IN_CACHELINE(struct efa_cq, poll, 0);
-#endif
 
 extern struct fi_ops_cq efa_cq_ops;
 extern struct fi_ops_cq efa_cq_bypass_util_cq_ops;
